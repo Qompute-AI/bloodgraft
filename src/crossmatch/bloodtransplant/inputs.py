@@ -155,3 +155,172 @@ def generate_inputs(
             seen.add(k)
             out.append(c)
     return out
+
+
+# -- cases for any shape (ADR 0005) ----------------------------------------------------------
+
+_LENGTHS = (0, 1, 2, 3, 7, 8, 16)
+_MAX_RANDOM_LENGTH = 64
+_TEXT_ALPHABET = b"0123456789+-abcxyzABCXYZ .,:;=_/\t\n"
+_TEXT_SNIPPETS = (b"0", b"7", b"42", b"-1", b"+12", b"123456", b"2147483647", b"99999999999",
+                  b"0x1f", b"abc", b"Hello", b" 12 ", b"a=1", b"", b"\t", b"z", b"9a",
+                  b"007", b"-", b"1.5")
+
+
+def _byte_like(t: CType) -> bool:
+    return t.kind == "int" and t.bits == 8
+
+
+def _text_bytes(rng: random.Random, n: int) -> list[int]:
+    if rng.random() < 0.5:
+        snip = rng.choice(_TEXT_SNIPPETS)
+        raw = (snip * (n // max(len(snip), 1) + 1))[:n] if snip else b""
+        raw = raw + bytes(rng.choice(_TEXT_ALPHABET) for _ in range(n - len(raw)))
+    else:
+        raw = bytes(rng.choice(_TEXT_ALPHABET) for _ in range(n))
+    return list(raw[:n])
+
+
+def _as_elem(t: CType, b: int) -> int:
+    return b - 256 if t.signed and b > 127 else b
+
+
+def _value(t: Any, rng: random.Random, mode: str, k: int, r: Range = None) -> Any:
+    """A value of any value type. `mode` is edge | zero | random; `k` picks among edges."""
+    from ..vtypes import ArrayT, StructT
+
+    if isinstance(t, StructT):
+        return {f.name: _value(f.type, rng, mode, k + i, None) for i, f in enumerate(t.fields)}
+    if isinstance(t, ArrayT):
+        if _byte_like(t.elem) if isinstance(t.elem, CType) else False:
+            if mode == "zero":
+                return [0] * t.n
+            if mode == "edge" and k % 2 == 0:
+                return [_as_elem(t.elem, b) for b in _text_bytes(rng, t.n)]
+        return [_value(t.elem, rng, mode, k + i, None) for i in range(t.n)]
+    if mode == "zero":
+        return False if t.kind == "bool" else (0.0 if t.kind == "float" else 0)
+    if mode == "edge":
+        edges = _edges_in(t, r)
+        return edges[k % len(edges)]
+    return _random_value(t, rng, r)
+
+
+def _buffer(t: Any, n: int, rng: random.Random, mode: str, k: int) -> list[Any]:
+    if isinstance(t, CType) and _byte_like(t) and mode != "zero" and (mode == "edge" or
+                                                                       rng.random() < 0.5):
+        return [_as_elem(t, b) for b in _text_bytes(rng, n)]
+    return [_value(t, rng, mode, k + i) for i in range(n)]
+
+
+def _cstring(t: CType, rng: random.Random, mode: str, k: int) -> list[int]:
+    if mode == "zero":
+        return []
+    if mode == "edge":
+        snip = _TEXT_SNIPPETS[k % len(_TEXT_SNIPPETS)]
+        return [_as_elem(t, b) for b in snip]
+    n = rng.choice((0, 1, 2, 3, 5, 8, 12, 24))
+    if rng.random() < 0.75:
+        raw = _text_bytes(rng, n)
+    else:
+        raw = [rng.randint(1, 255) for _ in range(n)]
+    return [_as_elem(t, b) for b in raw if b != 0]
+
+
+def generate_cases(
+    spec: Any,
+    seed: int = 0,
+    n_random: int = 200,
+    domains: dict[str, tuple[float, float]] | None = None,
+    global_inits: dict[str, Any] | None = None,
+    n_edge: int = 60,
+) -> list[Any]:
+    """Cases for any function shape (see `codec.FnSpec`), deduplicated, edge cases first.
+
+    `domains` restricts a scalar parameter, including a length parameter, to (low, high).
+    `global_inits` are the C initializers: the first case starts from them, and `const`
+    globals always have them.
+    """
+    from .codec import Case, encode_case
+
+    domains = domains or {}
+    global_inits = global_inits or {}
+    if spec.scalar_only:
+        types = [p.shape.vt for p in spec.params]
+        tuples = generate_inputs(types, seed=seed, n_random=n_random,
+                                 ranges=[domains.get(p.name) for p in spec.params])
+        return [Case(t) for t in tuples]
+
+    rng = random.Random(seed)
+    length_params = {p.shape.length for p in spec.params
+                     if p.shape.kind == "buffer" and p.shape.length}
+    by_name = {p.name: p for p in spec.params}
+
+    def lengths(mode: str, k: int) -> dict[str, int]:
+        out = {}
+        for i, name in enumerate(sorted(length_params)):
+            t = by_name[name].shape.vt
+            lo, hi = 0, _MAX_RANDOM_LENGTH
+            if name in domains:
+                lo, hi = max(0, int(domains[name][0])), int(domains[name][1])
+            if isinstance(t, CType) and t.kind == "int":
+                hi = min(hi, 2 ** (t.bits - (1 if t.signed else 0)) - 1)
+            if mode == "random":
+                out[name] = rng.randint(lo, max(lo, hi))
+            else:
+                choices = [n for n in _LENGTHS if lo <= n <= hi] or [lo]
+                out[name] = choices[(k + i) % len(choices)]
+        return out
+
+    def globals_value(mode: str, k: int) -> dict[str, Any] | None:
+        g = spec.globals_t
+        if g is None:
+            return None
+        value = {}
+        for i, f in enumerate(g.fields):
+            if f.name in spec.const_globals or (mode == "init" and f.name in global_inits):
+                value[f.name] = global_inits[f.name]
+            else:
+                value[f.name] = _value(f.type, rng, "zero" if mode == "init" else mode, k + i)
+        return value
+
+    def stdin(mode: str, k: int) -> bytes:
+        if not spec.reads_stdin:
+            return b""
+        if mode in ("init", "zero"):
+            return b""
+        if mode == "edge":
+            return _TEXT_SNIPPETS[k % len(_TEXT_SNIPPETS)] + (b"\n" if k % 3 == 0 else b"")
+        return bytes(_text_bytes(rng, rng.choice((0, 1, 2, 4, 8))))
+
+    def one(mode: str, k: int) -> Any:
+        vmode = "zero" if mode == "init" else mode
+        lens = lengths("edge" if mode == "init" else mode, k)
+        args: list[Any] = []
+        for i, p in enumerate(spec.params):
+            s = p.shape
+            if s.kind == "scalar":
+                if p.name in lens:
+                    args.append(lens[p.name])
+                else:
+                    args.append(_value(s.vt, rng, vmode, k + i, domains.get(p.name)))
+            elif s.kind == "struct":
+                args.append(_value(s.vt, rng, vmode, k + i))
+            elif s.kind == "buffer":
+                n = lens[s.length] if s.length else (s.fixed or 1)
+                args.append(_buffer(s.vt, n, rng, vmode, k + i))
+            else:
+                args.append(_cstring(s.vt, rng, vmode, k + i))
+        return Case(tuple(args), globals_value(mode, k), stdin(vmode, k))
+
+    cases = [one("init", 0)]
+    cases += [one("edge", k) for k in range(n_edge)]
+    cases += [one("random", k) for k in range(n_random)]
+    seen: set[str] = set()
+    out = []
+    for c in cases:
+        key = encode_case(spec, c)
+        if key not in seen:
+            seen.add(key)
+            out.append(c)
+    return out

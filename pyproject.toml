@@ -22,6 +22,9 @@ crossmatch = "crossmatch.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"crossmatch.bloodgraft" = ["runtime/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["blood: needs the Blood toolchain (skipped when it is absent)"]

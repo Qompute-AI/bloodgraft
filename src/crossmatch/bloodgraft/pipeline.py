@@ -23,6 +23,8 @@ def graft_all(
     A function whose callee is not verified is skipped (and reported), because its check
     would be judging the callee's stub, not the function itself.
     """
+    if getattr(judge, "report", None) is None:
+        judge.report = report
     wanted = set(only) if only is not None else None
     outcomes: dict[str, LoopOutcome] = {}
     for layer in report.graph.layers():

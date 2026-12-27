@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import IO, Any, Protocol
 
 from ..model import CFunction
-from .values import decode, encode
+from .codec import Case, FnSpec, encode_case
 
 
 class CandidateError(RuntimeError):
@@ -32,27 +32,20 @@ class CandidateError(RuntimeError):
 @dc.dataclass(frozen=True)
 class CandidateResult:
     status: str  # ok | trap | crash | hang | skipped
-    value: Any = None
+    tokens: tuple[str, ...] = ()
     detail: str = ""
 
 
 class Candidate(Protocol):
     def prepare(self) -> None: ...
 
-    def call_all(self, cases: Sequence[tuple[Any, ...]]) -> list[CandidateResult]: ...
-
-
-def _spec(fn: CFunction) -> str:
-    def t(c):
-        return {"kind": c.kind, "bits": c.bits, "signed": c.signed, "text": c.text}
-
-    return json.dumps({"params": [t(p.ctype) for p in fn.params], "ret": t(fn.ret)})
+    def call_all(self, cases: Sequence[Case]) -> list[CandidateResult]: ...
 
 
 class _Worker:
-    def __init__(self, library: Path, symbol: str, spec: str) -> None:
+    def __init__(self, library: Path, spec: str) -> None:
         self.proc = subprocess.Popen(
-            [sys.executable, "-m", "crossmatch.bloodtransplant.worker", str(library), symbol, spec],
+            [sys.executable, "-m", "crossmatch.bloodtransplant.worker", str(library), spec],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
             bufsize=1,
         )
@@ -85,13 +78,15 @@ class DylibCandidate:
     ) -> None:
         self.library = Path(library)
         self.fn = fn
-        self.symbol = symbol or fn.export_symbol
+        self.spec = FnSpec.of(fn)
+        if symbol:
+            self.spec = dc.replace(self.spec, symbol=symbol)
         self.timeout = timeout
         self.max_failures = max_failures
-        self._spec = _spec(fn)
+        self._spec_json = json.dumps(self.spec.to_dict())
 
     def _start(self) -> _Worker:
-        w = _Worker(self.library, self.symbol, self._spec)
+        w = _Worker(self.library, self._spec_json)
         line = w.readline(60.0)
         if line is None or not line.startswith("ready"):
             w.kill()
@@ -107,22 +102,20 @@ class DylibCandidate:
             raise CandidateError(f"{self.library} does not exist")
         self._start().kill()
 
-    def call_all(self, cases: Sequence[tuple[Any, ...]]) -> list[CandidateResult]:
+    def call_all(self, cases: Sequence[Any]) -> list[CandidateResult]:
         out: list[CandidateResult] = []
         failures = 0
         worker: _Worker | None = None
         try:
-            for case in cases:
+            for raw in cases:
+                case = raw if isinstance(raw, Case) else Case(tuple(raw))
                 if failures >= self.max_failures:
                     out.append(CandidateResult("skipped"))
                     continue
                 if worker is None:
                     worker = self._start()
-                line_in = " ".join(
-                    encode(p.ctype, v) for p, v in zip(self.fn.params, case, strict=True)
-                )
                 try:
-                    worker.inp.write(line_in + "\n")
+                    worker.inp.write(encode_case(self.spec, case) + "\n")
                     worker.inp.flush()
                 except BrokenPipeError:
                     reply = ""
@@ -136,8 +129,8 @@ class DylibCandidate:
                     out.append(CandidateResult("crash", detail="the port crashed"))
                     worker.kill()
                     worker, failures = None, failures + 1
-                elif reply.startswith("ok "):
-                    out.append(CandidateResult("ok", decode(self.fn.ret, reply[3:].strip())))
+                elif reply.startswith("ok"):
+                    out.append(CandidateResult("ok", tuple(reply[2:].split())))
                 elif reply.startswith("trap"):
                     out.append(CandidateResult("trap", detail=reply.strip()))
                 else:

@@ -22,7 +22,7 @@ Feature: Crossmatch writes language-aware SLM corpora from verified work only
     When I write the corpus
     Then "graph.jsonl" has one record per scanned function
     And the graph record for "dist32" lists callees "abs32" and "add32"
-    And the graph record for "bump" has the blocker "global-state"
+    And the graph record for "next_id" has the blocker "static-local"
 
   Scenario: A prompt pack is ready for any chat-format SLM
     When I export the prompt for "gcd"

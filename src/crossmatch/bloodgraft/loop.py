@@ -271,11 +271,13 @@ class Judge:
         package: PortPackage,
         source: Path,
         config: CheckConfig | None = None,
+        report: Any = None,
     ) -> None:
         self.toolchain = toolchain
         self.package = package
         self.source = Path(source)
         self.config = config or CheckConfig()
+        self.report = report  # ScanReport, for the struct layout check
 
     def judge(self, fn: CFunction) -> Judgement:
         chk = self.toolchain.check(self.package.root)
@@ -285,6 +287,13 @@ class Judge:
         built = self.toolchain.build_cdylib(self.package.root, out, self.package.name)
         if not built.ok or built.library is None:
             return Judgement(False, "build", built.output[-1200:])
+        if self.report is not None and built.header is not None:
+            from ..bloodtransplant.layout import check_layout
+
+            bad = check_layout(self.report, built.header, out, self.config.include_dirs,
+                               self.config.defines)
+            if bad:
+                return Judgement(False, "layout", "Blood struct layout differs from C:\n" + bad)
         verdict = check_function(fn, self.source, DylibCandidate(built.library, fn), self.config)
         if verdict.ok:
             return Judgement(True, "check", verdict.reason, verdict)
@@ -293,9 +302,7 @@ class Judge:
 
 def _verdict_feedback(v: Verdict) -> str:
     if v.counterexample is not None:
-        c = v.counterexample.to_dict()
-        return (f"{v.reason}.\nSmallest failing input: {c['call']}\n"
-                f"C returns {c['expected']}, the Blood port gave {c['got']}.")
+        return (f"{v.reason}.\nSmallest failing input: {v.counterexample.describe()}.")
     return v.reason
 
 

@@ -1,0 +1,111 @@
+== count_byte
+let n: u64 = 0u64
+let i: u64 = 0u64
+while i < len {
+    if buf[i] == c { n = n + 1u64 }
+    i = i + 1u64
+}
+n
+== fill
+let i: u64 = 0u64
+while i < n {
+    out[i] = v
+    i = i + 1u64
+}
+== add_into
+let i: u64 = 0u64
+while i < n {
+    dst[i] = dst[i] + src[i]
+    i = i + 1u64
+}
+== my_strlen
+let n: u64 = 0u64
+while s[n] != 0i8 { n = n + 1u64 }
+n
+== parse_uint
+let v: i32 = 0i32
+let i: u64 = 0u64
+while s[i] >= 48i8 && s[i] <= 57i8 {
+    if v > 100000000i32 { return -1i32 }
+    v = v * 10i32 + (s[i].to_i32() - 48i32)
+    i = i + 1u64
+}
+v
+== manhattan
+let dx = a.x - b.x
+let dy = a.y - b.y
+if dx < 0i32 { dx = -dx }
+if dy < 0i32 { dy = -dy }
+dx + dy
+== midpoint
+Point { x: a.x / 2i32 + b.x / 2i32, y: a.y / 2i32 + b.y / 2i32 }
+== box_area
+(b.hi.x - b.lo.x).to_i64() * (b.hi.y - b.lo.y).to_i64()
+== box_grow
+b.lo.x = b.lo.x - d
+b.lo.y = b.lo.y - d
+b.hi.x = b.hi.x + d
+b.hi.y = b.hi.y + d
+b.tag[0u64] = 103u8
+b.area = box_area(b)
+== divmod
+q[0u64] = a / b
+r[0u64] = a % b
+== tick
+g.counter = g.counter + 1i32
+g.counter
+== record
+let k = (v % 8u32).to_u64()
+g.hist[k] = g.hist[k] + 1u32
+g.counter = g.counter + 1i32
+== to_hex
+out[0u64] = HEX[(b >> 4u8).to_u64()].to_i8()
+out[1u64] = HEX[(b & 15u8).to_u64()].to_i8()
+== print_point
+io_put_str(1i32, "(")
+io_put_i64(1i32, p.x.to_i64(), 0u64, false, false)
+io_put_str(1i32, ", ")
+io_put_i64(1i32, p.y.to_i64(), 0u64, false, false)
+io_put_str(1i32, ")\n")
+== report
+io_put_s(1i32, name, 0u64, false)
+io_put_str(1i32, "=")
+io_put_i64(1i32, v.to_i64(), 5u64, false, false)
+io_put_str(1i32, "|")
+io_put_hex(1i32, (v.to_u32() & 255u32).to_u64(), 4u64, false, true, false)
+io_put_str(1i32, "|")
+io_put_hex(1i32, (v.to_u32() & 255u32).to_u64(), 2u64, true, false, true)
+io_put_str(1i32, "\n")
+== warn
+io_put_str(2i32, "warning ")
+io_put_i64(2i32, code.to_i64(), 0u64, false, false)
+io_put_str(2i32, "\n")
+io_put_str(1i32, "done\n")
+code
+== echo_upper
+let c = io_get_char()
+if c >= 97i32 && c <= 122i32 { c = c - 32i32 }
+if c != -1i32 { let _ = io_put_char(1i32, c) }
+c
+== WRONG fill
+let i: u64 = 1u64
+while i < n {
+    out[i] = v
+    i = i + 1u64
+}
+== WRONG tick
+g.counter + 1i32
+== WRONG box_grow
+b.lo.x = b.lo.x - d
+b.lo.y = b.lo.y - d
+b.hi.x = b.hi.x + d
+b.hi.y = b.hi.y + d
+b.area = box_area(b)
+== WRONG print_point
+io_put_str(1i32, "(")
+io_put_i64(1i32, p.x.to_i64(), 0u64, false, false)
+io_put_str(1i32, ",")
+io_put_i64(1i32, p.y.to_i64(), 0u64, false, false)
+io_put_str(1i32, ")\n")
+== WRONG my_strlen
+s.len()

@@ -31,32 +31,43 @@ _BEGIN = "    // crossmatch:body-begin"
 _END = "    // crossmatch:body-end"
 
 
-def zero_literal(fn: CFunction) -> str:
-    t = fn.ret.blood
-    if t == "bool":
+RUNTIME = Path(__file__).parent / "runtime"
+
+
+def zero_value(t: Any) -> str:
+    """A Blood literal of the zero value of any value type."""
+    from ..vtypes import ArrayT, StructT, blood_type
+
+    if isinstance(t, StructT):
+        fields = ", ".join(f"{f.blood_name}: {zero_value(f.type)}" for f in t.fields)
+        return f"{t.name} {{ {fields} }}"
+    if isinstance(t, ArrayT):
+        return f"[{zero_value(t.elem)}; {t.n}]"
+    bt = blood_type(t)
+    if bt == "bool":
         return "false"
-    if t and t.startswith("f"):
-        return f"0.0{t}"
-    return f"0{t}"
+    return f"0.0{bt}" if bt.startswith("f") else f"0{bt}"
 
 
-def _sig(fn: CFunction, name: str) -> str:
-    params = ", ".join(p.blood_decl for p in fn.params)
-    return f"fn {name}({params}) -> {fn.ret.blood}"
+def zero_literal(fn: CFunction) -> str:
+    return "" if fn.ret_vt is None else zero_value(fn.ret_vt)
+
+
+def _stub_body(fn: CFunction) -> str:
+    z = zero_literal(fn)
+    return "assert false" + (f"\n{z}" if z else "")
 
 
 def render_function(fn: CFunction, body: str | None, status: str, note: str = "") -> str:
-    """The text of `fn_<name>.blood`."""
+    """The text of `fn_<name>.blood`: the plain function and its `@export` wrapper."""
     sig = fn.blood_signature
     if sig is None:
         raise ValueError(f"{fn.name} has no Blood signature")
-    params = ", ".join(p.name for p in fn.params)
-    if body is None:
-        text = f"    assert false\n    {zero_literal(fn)}"
-    else:
-        text = "\n".join("    " + ln if ln.strip() else ln for ln in body.strip("\n").splitlines())
+    text = body if body is not None else _stub_body(fn)
+    text = "\n".join("    " + ln if ln.strip() else ln for ln in text.strip("\n").splitlines())
     wrap = "@overflow(wrap)\n" if fn.unsigned_arith else ""
     note_line = f"// note: {note}\n" if note else ""
+    export = fn.signature("cm_" + fn.name, export=True)
     return (
         f"// crossmatch: {fn.name} status={status}\n"
         f"// source: {Path(fn.file).name}:{fn.line}\n"
@@ -64,8 +75,29 @@ def render_function(fn: CFunction, body: str | None, status: str, note: str = ""
         "namespace port\n\n"
         f"{wrap}pub {sig} {{\n{_BEGIN}\n{text}\n{_END}\n}}\n\n"
         f'@export("{fn.export_symbol}")\n'
-        f"pub {_sig(fn, 'cm_' + fn.name)} {{ {fn.blood_name}({params}) }}\n"
+        f"pub {export} {{ {fn.blood_name}({fn.call_args()}) }}\n"
     )
+
+
+def render_types(report: ScanReport) -> str:
+    """`types.blood`: C structs, the Globals state and constant tables."""
+    from ..vtypes import blood_type, flatten, leaves
+
+    out = ["// crossmatch: types from the C source. Generated; do not edit.", "namespace port", ""]
+    structs = list(report.structs) + ([report.globals_t] if report.globals_t else [])
+    for st in structs:
+        fields = "\n".join(f"    {f.blood_name}: {blood_type(f.type)}" for f in st.fields)
+        out += ["@repr(C) @derive(Copy)", f"pub struct {st.name} {{", fields, "}", ""]
+    for name, (arr, values) in report.tables.items():
+        lits = []
+        for (_, lt), v in zip(leaves(arr, ""), flatten(arr, values), strict=True):
+            bt = blood_type(lt)
+            lits.append(("true" if v else "false") if bt == "bool" else
+                        (f"{float(v)!r}{bt}" if bt.startswith("f") else f"{int(v)}{bt}"))
+        rows = [", ".join(lits[i:i + 12]) for i in range(0, len(lits), 12)]
+        body = ",\n    ".join(rows)
+        out += [f"pub const {name}: {blood_type(arr)} = [", f"    {body},", "]", ""]
+    return "\n".join(out)
 
 
 @dc.dataclass
@@ -100,9 +132,16 @@ class PortPackage:
             "Package {\n"
             f'    name: "{pkg_name}"\n'
             '    version: "0.1.0"\n'
-            '    ffi: Ffi { symbols: ["cm_*"] }\n'
+            "    ffi: Ffi {\n"
+            '        symbols: ["cm_*", "cmio_*"]\n'
+            '        common: Link { c_sources: ["crossmatch_io.c"] }\n'
+            "    }\n"
             "}\n"
         )
+        for runtime in ("crossmatch_io.c", "crossmatch_io.blood"):
+            (root / runtime).write_text((RUNTIME / runtime).read_text())
+        (root / "types.blood").write_text(render_types(report))
+        manifest["char_signed"] = report.char_signed
         (root / ".gitignore").write_text("*.dylib\n*.so\nbuild/\n")
         for fn in report.functions:
             entry = manifest["functions"].get(fn.name)

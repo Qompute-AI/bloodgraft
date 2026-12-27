@@ -5,12 +5,12 @@ Feature: The crossmatch command line
     When I run "crossmatch scan tests/fixtures/c/arith.c"
     Then the exit code is 0
     And the output contains "portable  add32"
-    And the output contains "blocked   bump"
+    And the output contains "blocked   next_id"
     And the output contains "can be ported"
 
   Scenario: scan --json is a stable, parseable report
     When I run "crossmatch scan tests/fixtures/c/arith.c --json"
-    Then the output is JSON with "schema" equal to "crossmatch.scan/1"
+    Then the output is JSON with "schema" equal to "crossmatch.scan/2"
 
   Scenario: graph prints porting layers and Mermaid
     When I run "crossmatch graph tests/fixtures/c/arith.c"

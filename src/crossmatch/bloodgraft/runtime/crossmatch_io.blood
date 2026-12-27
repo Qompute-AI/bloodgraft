@@ -1,0 +1,172 @@
+// Crossmatch I/O runtime for ports. Generated into every port package; do not edit.
+//
+// Ports print and read only through these helpers, so the Blood compiler can see every
+// effect (`needs { CIo }`) and Crossmatch can capture it while checking.
+namespace port
+
+extern service CIo {
+    fn write(fd: i32, data: [u8]) -> i64 = "cmio_write"
+    fn read_byte() -> i32 = "cmio_read_byte"
+}
+
+extern service CIoCtl {
+    fn begin(data: [u8]) = "cmio_begin"
+    fn len(fd: i32) -> u64 = "cmio_len"
+    fn take(fd: i32, mut dst: [u8]) -> u64 = "cmio_take"
+    fn end() = "cmio_end"
+}
+
+@export("cm__io_begin")
+pub fn cm__io_begin(data: [u8]) needs { CIoCtl } { CIoCtl.begin(data) }
+
+@export("cm__io_len")
+pub fn cm__io_len(fd: i32) -> u64 needs { CIoCtl } { CIoCtl.len(fd) }
+
+@export("cm__io_take")
+pub fn cm__io_take(fd: i32, mut dst: [u8]) -> u64 needs { CIoCtl } { CIoCtl.take(fd, mut dst) }
+
+@export("cm__io_end")
+pub fn cm__io_end() needs { CIoCtl } { CIoCtl.end() }
+
+/// Write bytes to stdout (fd 1) or stderr (fd 2), like `fwrite`.
+pub fn io_put_bytes(fd: i32, data: [u8]) needs { CIo } {
+    let _ = CIo.write(fd, data)
+}
+
+/// Write a C string (a slice that may hold a terminating 0) up to its first 0 byte.
+pub fn io_put_cstr(fd: i32, s: [i8]) needs { CIo } {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s[i] == 0i8 { break }
+        b.push_byte(s[i].to_u8())
+        i = i + 1u64
+    }
+    let _ = CIo.write(fd, b.view_of())
+}
+
+/// Same as `io_put_cstr`, for unsigned bytes.
+pub fn io_put_ucstr(fd: i32, s: [u8]) needs { CIo } {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s[i] == 0u8 { break }
+        i = i + 1u64
+    }
+    let _ = CIo.write(fd, s[0u64..i])
+}
+
+/// Write a text literal.
+pub fn io_put_str(fd: i32, s: str) needs { CIo } {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    let _ = CIo.write(fd, b.view_of())
+}
+
+/// `putchar(c)`: write the low byte of `c` and return it as an unsigned char value.
+pub fn io_put_char(fd: i32, c: i32) -> i32 needs { CIo } {
+    let one = [(c & 255i32).to_u8()]
+    let _ = CIo.write(fd, one)
+    c & 255i32
+}
+
+/// `getchar()`: the next input byte, or -1 at the end of input.
+pub fn io_get_char() -> i32 needs { CIo } { CIo.read_byte() }
+
+fn io_digits(mut b: std.bytes.Bytes, v: u64, base: u64, upper: bool) {
+    let tmp: [u8; 24] = [0u8; 24]
+    let n: u64 = 0u64
+    let x = v
+    if x == 0u64 {
+        tmp[0u64] = 48u8
+        n = 1u64
+    }
+    while x > 0u64 {
+        let d = (x % base).to_u8()
+        tmp[n] = if d < 10u8 { 48u8 + d } else { if upper { 55u8 + d } else { 87u8 + d } }
+        n = n + 1u64
+        x = x / base
+    }
+    while n > 0u64 {
+        n = n - 1u64
+        b.push_byte(tmp[n])
+    }
+}
+
+fn io_pad(fd: i32, body: [u8], neg: bool, width: u64, zero: bool, left: bool) needs { CIo } {
+    let len = body.len() + (if neg { 1u64 } else { 0u64 })
+    let pad = if width > len { width - len } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(width + len)
+    if !left && !zero {
+        let i: u64 = 0u64
+        while i < pad { out.push_byte(32u8); i = i + 1u64 }
+    }
+    if neg { out.push_byte(45u8) }
+    if !left && zero {
+        let i: u64 = 0u64
+        while i < pad { out.push_byte(48u8); i = i + 1u64 }
+    }
+    out.push_bytes(body)
+    if left {
+        let i: u64 = 0u64
+        while i < pad { out.push_byte(32u8); i = i + 1u64 }
+    }
+    let _ = CIo.write(fd, out.view_of())
+}
+
+/// printf `%d`/`%i` (and `%ld`, `%lld`) with width, `0` and `-` flags.
+pub fn io_put_i64(fd: i32, v: i64, width: u64, zero: bool, left: bool) needs { CIo } {
+    let neg = v < 0i64
+    let mag = if neg { (0i64 - (v + 1i64)).to_u64() + 1u64 } else { v.to_u64() }
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    io_digits(mut b, mag, 10u64, false)
+    io_pad(fd, b.view_of(), neg, width, zero, left)
+}
+
+/// printf `%u` (and `%lu`, `%llu`, `%zu`).
+pub fn io_put_u64(fd: i32, v: u64, width: u64, zero: bool, left: bool) needs { CIo } {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    io_digits(mut b, v, 10u64, false)
+    io_pad(fd, b.view_of(), false, width, zero, left)
+}
+
+/// printf `%x` / `%X`.
+pub fn io_put_hex(fd: i32, v: u64, width: u64, zero: bool, left: bool, upper: bool) needs { CIo } {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    io_digits(mut b, v, 16u64, upper)
+    io_pad(fd, b.view_of(), false, width, zero, left)
+}
+
+/// printf `%o`.
+pub fn io_put_oct(fd: i32, v: u64, width: u64, zero: bool, left: bool) needs { CIo } {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    io_digits(mut b, v, 8u64, false)
+    io_pad(fd, b.view_of(), false, width, zero, left)
+}
+
+/// printf `%c` with a width.
+pub fn io_put_c(fd: i32, c: i32, width: u64, left: bool) needs { CIo } {
+    let one = [(c & 255i32).to_u8()]
+    io_pad(fd, one, false, width, false, left)
+}
+
+/// printf `%s` of a C string slice, with a width.
+pub fn io_put_s(fd: i32, s: [i8], width: u64, left: bool) needs { CIo } {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s[i] == 0i8 { break }
+        b.push_byte(s[i].to_u8())
+        i = i + 1u64
+    }
+    io_pad(fd, b.view_of(), false, width, false, left)
+}
+
+/// printf `%s` of unsigned bytes, with a width.
+pub fn io_put_us(fd: i32, s: [u8], width: u64, left: bool) needs { CIo } {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s[i] == 0u8 { break }
+        i = i + 1u64
+    }
+    io_pad(fd, s[0u64..i], false, width, false, left)
+}

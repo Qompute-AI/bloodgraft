@@ -35,8 +35,8 @@ Feature: BloodGraft writes the Blood side of a port
     Then the package has a file for "add32"
     And the status of "add32" is "stub"
     And the file for "add32" contains "assert false"
-    And the package has no file for "bump"
-    And the status of "bump" is "blocked"
+    And the package has no file for "next_id"
+    And the status of "next_id" is "blocked"
     And the manifest records the source hash
 
   Scenario: Priming again never overwrites a body

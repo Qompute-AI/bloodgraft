@@ -352,7 +352,10 @@ class _Scanner:
         if used:
             globals_t = StructT("Globals", "struct crossmatch_globals",
                                 tuple(Field(g.name, g.vt) for g in used))
-            funcs = [dc.replace(f, globals_t=globals_t) if f.needs_globals else f for f in funcs]
+            inits = {g.name: g.init for g in used}
+            consts = tuple(g.name for g in used if g.const)
+            funcs = [dc.replace(f, globals_t=globals_t, global_inits=inits, const_globals=consts)
+                     if f.needs_globals else f for f in funcs]
         graph = BehaviorGraph.build({f.name: f.calls for f in funcs})
         return ScanReport(
             str(self.src), hashlib.sha256(self.data).hexdigest(), tuple(funcs), graph,

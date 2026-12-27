@@ -13,7 +13,7 @@ Feature: BloodTransplant routes callers to verified ports through a proxy
     When I plan the transplant
     Then "max32" and "dist32" are routed
     And "add32" stays in C because "status stub"
-    And "bump" stays in C because "status blocked"
+    And "next_id" stays in C because "status blocked"
     And the plan records the behavior graph
 
   Scenario: Callers reach the port through the original name, and the switch restores C

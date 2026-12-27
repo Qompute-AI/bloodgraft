@@ -1,18 +1,20 @@
-"""The C oracle: compile the original function with sanitizers and run it on generated inputs.
+"""The C oracle: compile the original function with sanitizers and run it on generated cases.
 
-Design notes (see docs/adr/0002-oracle-is-a-sanitized-harness.md):
+Design (ADR 0002, ADR 0005):
 
-* The oracle is a generated C harness that `#include`s the original source, so `static`
-  functions can be tested and the code under test is exactly the code that ships.
-* It is a separate process, because AddressSanitizer on macOS refuses to load into a host
-  that was not built with it, and because an ASan abort or a hang must not take Crossmatch
-  down. After a crash or hang the run resumes at the next input.
-* Every case runs in a forked child with sanitizer recovery turned off. UBSan in recover
-  mode reports each source location only once, so a second undefined input at the same
-  line would pass silently; in a fresh child every undefined input aborts and is reported.
-  A marker on stderr before each case attributes the report to the input that caused it.
-* The harness runs inside a macOS sandbox profile that denies network and writes outside
-  its work directory, because it executes the code being ported.
+* A generated harness `#include`s the original source, so `static` functions and globals are
+  reachable and the code under test is exactly the code that ships. `main` is renamed.
+* It is built with AddressSanitizer and UndefinedBehaviorSanitizer, recovery off, and run
+  as a separate process under a macOS sandbox profile (no network, no writes outside its
+  work directory).
+* The harness reads all cases from a file, then forks one child per case. The parent
+  allocates every buffer at exactly its length, so ASan reports a read past the end. It
+  also sets the globals. The child gets its own stdin (a pipe holding the case's input)
+  and its own stdout and stderr files. Sanitizer reports go to per-process log files
+  (`log_path`), so they never mix with the program's output and are attributed to the
+  exact case.
+* The child writes the observation (return value, mutable parameters and globals after
+  the call) to a pipe. The parent waits for it with a timeout and prints one line per case.
 """
 
 from __future__ import annotations
@@ -29,19 +31,18 @@ from pathlib import Path
 from typing import Any
 
 from ..model import CFunction, CType
-from .values import decode, encode
+from ..vtypes import VT, StructT, c_leaf_exprs, leaves
+from .codec import Case, FnSpec, Leaf, decode_observation, encode_case
 
-_MARK = "\x01CASE "
 _SANITIZERS = "-fsanitize=address,undefined,float-cast-overflow"
 _FLAGS = [
-    "-O1", "-g", "-fno-omit-frame-pointer", _SANITIZERS,
-    "-fno-sanitize-recover=all",
+    "-O1", "-g", "-fno-omit-frame-pointer", _SANITIZERS, "-fno-sanitize-recover=all",
     "-ffp-contract=off", "-w",
 ]
 _SANDBOX_PROFILE = """(version 1)
 (allow default)
 (deny network*)
-(deny file-write* (require-not (subpath "{work}")) (require-not (subpath "/dev")))
+(deny file-write* (require-all (require-not (subpath "{work}")) (require-not (subpath "/dev"))))
 """
 
 
@@ -52,47 +53,126 @@ class OracleError(RuntimeError):
 @dc.dataclass(frozen=True)
 class OracleResult:
     status: str  # ok | ub | crash | hang
-    value: Any = None
+    value: Any = None  # the return value (scalar or struct value), for convenience
     detail: str = ""
+    observation: tuple[Leaf, ...] = ()
 
 
-def _c_parse(t: CType, tok: str) -> str:
-    if t.kind == "int":
-        conv = "strtoll" if t.signed else "strtoull"
-        return f"({t.c_name}){conv}({tok}, NULL, 10)"
+# -- C generation --------------------------------------------------------------------------
+
+
+def _parse_expr(t: CType) -> str:
     if t.kind == "bool":
-        return f"(bool)atoi({tok})"
-    if t.bits == 32:
-        return f"cm_f32(strtoul({tok}, NULL, 16))"
-    return f"cm_f64(strtoull({tok}, NULL, 16))"
+        return "cm_b(&c)"
+    if t.kind == "float":
+        return "cm_f(&c)" if t.bits == 32 else "cm_d(&c)"
+    return "cm_i(&c)" if t.signed else "cm_u(&c)"
 
 
-def _c_format(t: CType, expr: str) -> str:
-    if t.kind == "int":
-        if t.signed:
-            return f'snprintf(buf, sizeof buf, "%lld", (long long)({expr}))'
-        return f'snprintf(buf, sizeof buf, "%llu", (unsigned long long)({expr}))'
+def _print_stmt(t: CType, expr: str) -> str:
     if t.kind == "bool":
-        return f'snprintf(buf, sizeof buf, "%d", (int)({expr}))'
-    if t.bits == 32:
-        return f'snprintf(buf, sizeof buf, "%08x", cm_bits32({expr}))'
-    return f'snprintf(buf, sizeof buf, "%016llx", (unsigned long long)cm_bits64({expr}))'
+        return f'fprintf(rp, " %d", (int)({expr}));'
+    if t.kind == "float":
+        if t.bits == 32:
+            return f'fprintf(rp, " %08x", cm_bits32({expr}));'
+        return f'fprintf(rp, " %016llx", (unsigned long long)cm_bits64({expr}));'
+    if t.signed:
+        return f'fprintf(rp, " %lld", (long long)({expr}));'
+    return f'fprintf(rp, " %llu", (unsigned long long)({expr}));'
 
 
-def harness_source(fn: CFunction, source: Path) -> str:
-    parse = []
-    for i, p in enumerate(fn.params):
-        parse.append(
-            f"    tok = strtok_r({'line' if i == 0 else 'NULL'}, \" \\n\", &save);\n"
-            f"    if (!tok) {{ fprintf(stderr, \"bad case\\n\"); return 2; }}\n"
-            f"    {p.ctype.c_name} a{i} = {_c_parse(p.ctype, 'tok')};"
-        )
-    args = ", ".join(f"a{i}" for i in range(len(fn.params)))
+def _assign_leaves(t: VT, expr: str) -> list[str]:
+    return [f"{e} = ({lt.c_name}){_parse_expr(lt)};" for e, lt in c_leaf_exprs(t, expr)]
+
+
+def _skip_leaves(t: VT) -> list[str]:
+    return [f"(void){_parse_expr(lt)};" for _, lt in leaves(t, "")]
+
+
+def _print_leaves(t: VT, expr: str) -> list[str]:
+    return [_print_stmt(lt, e) for e, lt in c_leaf_exprs(t, expr)]
+
+
+def _pointee_text(c_text: str) -> str:
+    """`const uint8_t *` -> `uint8_t`: the element type to allocate."""
+    t = re.sub(r"\*\s*(restrict|__restrict)?\s*$", "", c_text.strip()).strip()
+    t = re.sub(r"\b(const|volatile|restrict|__restrict)\b", " ", t)
+    return " ".join(t.split())
+
+
+def harness_source(fn: CFunction, source: Path, spec: FnSpec | None = None) -> str:
+    spec = spec or FnSpec.of(fn)
+    parse: list[str] = []
+    after: list[str] = []
+    frees: list[str] = []
+    args: list[str] = []
+    for i, (p, ps) in enumerate(zip(fn.params, spec.params, strict=True)):
+        s, a = ps.shape, f"a{i}"
+        if s.kind == "scalar":
+            parse.append(f"{s.vt.c_name} {a} = ({s.vt.c_name}){_parse_expr(s.vt)};")
+            args.append(a)
+        elif s.kind == "struct":
+            st: StructT = s.vt
+            parse.append(f"{st.c_spelling} {a}; memset(&{a}, 0, sizeof {a});")
+            parse += _assign_leaves(st, a)
+            args.append(a if s.mode == "value" else f"&{a}")
+            if s.mutable:
+                after += _print_leaves(st, a)
+        elif s.kind == "buffer":
+            elem = _pointee_text(p.ctype.text)
+            parse.append(f"size_t n{i} = (size_t)cm_u(&c);")
+            parse.append(f"{elem} *{a} = malloc(n{i} * sizeof *{a});")
+            body = _assign_leaves(s.vt, f"{a}[k]")
+            parse.append(f"for (size_t k = 0; k < n{i}; k++) {{ {' '.join(body)} }}")
+            args.append(a)
+            frees.append(f"free({a});")
+            if s.mutable:
+                body = _print_leaves(s.vt, f"{a}[k]")
+                after.append(f"for (size_t k = 0; k < n{i}; k++) {{ {' '.join(body)} }}")
+        else:  # cstring
+            elem = _pointee_text(p.ctype.text)
+            parse.append(f"size_t n{i}; uint8_t *raw{i} = cm_hex(&c, &n{i});")
+            parse.append(f"{elem} *{a} = malloc(n{i} + 1); "
+                         f"if (n{i}) memcpy({a}, raw{i}, n{i}); {a}[n{i}] = 0; free(raw{i});")
+            args.append(a)
+            frees.append(f"free({a});")
+    if spec.globals_t is not None:
+        for f in spec.globals_t.fields:
+            if f.name in spec.const_globals:
+                parse += _skip_leaves(f.type)
+            else:
+                parse += _assign_leaves(f.type, f.name)
+            after += _print_leaves(f.type, f.name)
+    if spec.needs_io:
+        parse.append("size_t in_n; uint8_t *in_b = cm_hex(&c, &in_n);")
+        frees.append("free(in_b);")
+    call = f"{fn.name}({', '.join(args)})"
+    if fn.ret_vt is None:
+        invoke = f"{call};"
+        ret_print: list[str] = []
+    else:
+        ret_c = fn.ret.text if isinstance(fn.ret_vt, StructT) else fn.ret_vt.c_name
+        invoke = f"{ret_c} r = {call};"
+        ret_print = _print_leaves(fn.ret_vt, "r")
+    io_setup = ""
+    if spec.needs_io:
+        io_setup = """
+      int ip[2];
+      if (pipe(ip) == 0) {
+        if (in_n) (void)!write(ip[1], in_b, in_n);
+        close(ip[1]); dup2(ip[0], 0); close(ip[0]);
+      }
+      char path[4096];
+      snprintf(path, sizeof path, "%s/o.%zu", work, idx);
+      int fo = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600); dup2(fo, 1); close(fo);
+      snprintf(path, sizeof path, "%s/e.%zu", work, idx);
+      int fe = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600); dup2(fe, 2); close(fe);"""
+    nl = "\n      "
     return f"""/* generated by crossmatch: oracle harness for {fn.name} */
 #define main crossmatch_user_main
 #include "{source}"
 #undef main
-#include <inttypes.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -103,53 +183,76 @@ def harness_source(fn: CFunction, source: Path) -> str:
 #include <sys/wait.h>
 #include <unistd.h>
 
-static float cm_f32(unsigned long b) {{ uint32_t u = (uint32_t)b; float f; memcpy(&f, &u, 4); return f; }}
-static double cm_f64(unsigned long long b) {{ uint64_t u = b; double d; memcpy(&d, &u, 8); return d; }}
+static char *cm_next(char **c) {{
+  while (**c == ' ') (*c)++;
+  if (**c == 0 || **c == '\\n') {{ fprintf(stderr, "crossmatch: case ended early\\n"); _exit(2); }}
+  char *t = *c;
+  while (**c && **c != ' ' && **c != '\\n') (*c)++;
+  if (**c) {{ **c = 0; (*c)++; }}
+  return t;
+}}
+static long long cm_i(char **c) {{ return strtoll(cm_next(c), NULL, 10); }}
+static unsigned long long cm_u(char **c) {{ return strtoull(cm_next(c), NULL, 10); }}
+static bool cm_b(char **c) {{ return atoi(cm_next(c)) != 0; }}
+static float cm_f(char **c) {{ uint32_t u = (uint32_t)strtoul(cm_next(c), NULL, 16); float f; memcpy(&f, &u, 4); return f; }}
+static double cm_d(char **c) {{ uint64_t u = strtoull(cm_next(c), NULL, 16); double d; memcpy(&d, &u, 8); return d; }}
 static uint32_t cm_bits32(float f) {{ uint32_t u; memcpy(&u, &f, 4); return u; }}
 static uint64_t cm_bits64(double d) {{ uint64_t u; memcpy(&u, &d, 8); return u; }}
+static uint8_t *cm_hex(char **c, size_t *n) {{
+  char *t = cm_next(c);
+  if (strcmp(t, "-") == 0) {{ *n = 0; return malloc(1); }}
+  size_t len = strlen(t) / 2;
+  uint8_t *b = malloc(len ? len : 1);
+  for (size_t k = 0; k < len; k++) {{ unsigned v; sscanf(t + 2 * k, "%2x", &v); b[k] = (uint8_t)v; }}
+  *n = len;
+  return b;
+}}
 
-int main(void) {{
-  /* Read every case before forking. A child that leaves through exit() would otherwise
-     rewind the shared stdin offset and make the parent re-read cases it already ran. */
+int main(int argc, char **argv) {{
+  if (argc < 3) return 2;
+  const char *work = argv[2];
+  FILE *cf = fopen(argv[1], "r");
+  if (!cf) return 2;
   size_t n_lines = 0, cap = 256;
   char **lines = malloc(cap * sizeof *lines);
   char *buf_line = NULL; size_t buf_cap = 0;
-  while (getline(&buf_line, &buf_cap, stdin) > 0) {{
+  while (getline(&buf_line, &buf_cap, cf) > 0) {{
     if (n_lines == cap) {{ cap *= 2; lines = realloc(lines, cap * sizeof *lines); }}
     lines[n_lines++] = strdup(buf_line);
   }}
-  fclose(stdin);
-  size_t idx = 0;
+  fclose(cf);
   const char *t = getenv("CM_CASE_TIMEOUT_MS");
   int timeout_ms = t ? atoi(t) : 2000;
   int hangs = 0;
-  for (size_t li = 0; li < n_lines; li++) {{
-    char *line = lines[li];
-    char *save = NULL; char *tok = NULL; (void)tok; (void)save;
-{chr(10).join(parse)}
-    fprintf(stderr, "\\001CASE %zu\\n", idx);
-    fflush(stderr);
+  for (size_t idx = 0; idx < n_lines; idx++) {{
+    char *c = lines[idx];
+    {nl.join(parse)}
     fflush(stdout);
+    fflush(stderr);
     int fd[2];
     if (pipe(fd) != 0) return 3;
     pid_t pid = fork();
     if (pid < 0) return 3;
     if (pid == 0) {{
-      close(fd[0]);
-      {fn.ret.c_name} r = {fn.name}({args});
-      char buf[64];
-      int n = {_c_format(fn.ret, "r")};
-      if (write(fd[1], buf, (size_t)n) != n) _exit(4);
+      close(fd[0]);{io_setup}
+      {invoke}
+      fflush(stdout);
+      fflush(stderr);
+      FILE *rp = fdopen(fd[1], "w");
+      fputs("=", rp);
+      {nl.join(ret_print + after)}
+      fclose(rp);
       _exit(0);
     }}
     close(fd[1]);
-    char got[64]; size_t have = 0; int hung = 0;
+    size_t have = 0, gcap = 4096; char *got = malloc(gcap); int hung = 0;
     for (;;) {{
       struct pollfd p = {{fd[0], POLLIN, 0}};
       int rc = poll(&p, 1, timeout_ms);
       if (rc == 0) {{ hung = 1; break; }}
       if (rc < 0) continue;
-      ssize_t k = read(fd[0], got + have, sizeof got - 1 - have);
+      if (have + 1024 > gcap) {{ gcap *= 2; got = realloc(got, gcap); }}
+      ssize_t k = read(fd[0], got + have, gcap - 1 - have);
       if (k <= 0) break;
       have += (size_t)k;
     }}
@@ -159,11 +262,12 @@ int main(void) {{
     int st = 0;
     waitpid(pid, &st, 0);
     if (hung) {{ hangs++; if (hangs >= 3 && timeout_ms > 250) timeout_ms = 250; }}
-    if (hung) printf("%zu hang\\n", idx);
-    else if (WIFEXITED(st) && WEXITSTATUS(st) == 0 && have > 0) printf("%zu ok %s\\n", idx, got);
-    else printf("%zu fail\\n", idx);
+    if (hung) printf("%zu hang %d\\n", idx, (int)pid);
+    else if (WIFEXITED(st) && WEXITSTATUS(st) == 0 && have > 0 && got[0] == '=')
+      printf("%zu ok %d %s\\n", idx, (int)pid, got + 1);
+    else printf("%zu fail %d\\n", idx, (int)pid);
     fflush(stdout);
-    idx++;
+    {nl.join(frees)}
   }}
   return 0;
 }}
@@ -183,8 +287,10 @@ class Oracle:
         defines: Sequence[str] = (),
         timeout: float = 2.0,
         sandbox: bool | None = None,
+        const_globals: Sequence[str] | None = None,
     ) -> None:
         self.fn = fn
+        self.spec = FnSpec.of(fn, const_globals)
         self.source = Path(source).resolve()
         self.include_dirs = [Path(d).resolve() for d in include_dirs]
         self.defines = list(defines)
@@ -198,7 +304,7 @@ class Oracle:
     def build(self) -> Path:
         if self._exe and self._exe.exists():
             return self._exe
-        text = harness_source(self.fn, self.source)
+        text = harness_source(self.fn, self.source, self.spec)
         key = hashlib.sha256()
         for part in (text, " ".join(_FLAGS), " ".join(self.defines),
                      " ".join(map(str, self.include_dirs))):
@@ -212,104 +318,124 @@ class Oracle:
             c_file.write_text(text)
             cmd = ["clang", *_FLAGS, *[f"-I{d}" for d in self.include_dirs],
                    *[f"-D{d}" for d in self.defines], str(c_file), "-o", str(exe)]
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=120)
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=180)
             if proc.returncode != 0:
                 raise OracleError(f"oracle build failed for {self.fn.name}:\n{proc.stderr}")
         self._exe = exe
         return exe
 
     # -- run -----------------------------------------------------------------------------
-    def run(self, cases: Sequence[tuple[Any, ...]]) -> list[OracleResult]:
+    def run(self, cases: Sequence[Any]) -> list[OracleResult]:
+        """Run every case. A case is a `codec.Case`, or a tuple of scalars."""
+        norm = [c if isinstance(c, Case) else Case(tuple(c)) for c in cases]
         exe = self.build()
-        results: list[OracleResult | None] = [None] * len(cases)
+        results: list[OracleResult | None] = [None] * len(norm)
         start = 0
-        for _ in range(len(cases) + 2):
-            if start >= len(cases):
+        for _ in range(len(norm) + 2):
+            if start >= len(norm):
                 break
-            chunk = cases[start:]
-            out, err, rc = self._exec(exe, chunk)
-            rows = self._parse_stdout(out)
-            segments = self._parse_stderr(err)
+            chunk = norm[start:]
+            rows, work_files, rc = self._exec(exe, chunk)
             stalled_at: int | None = None
-            for j in range(len(chunk)):
+            for j, case in enumerate(chunk):
                 row = rows.get(j)
                 if row is None:
                     stalled_at = j
                     break
-                kind, payload = row
-                seg = segments.get(j, "")
-                if kind == "ok":
-                    results[start + j] = OracleResult("ok", decode(self.fn.ret, payload))
-                elif kind == "hang":
-                    results[start + j] = OracleResult("hang", detail="timed out")
-                elif "runtime error" in seg:
-                    first = next(ln for ln in seg.splitlines() if "runtime error" in ln)
-                    results[start + j] = OracleResult("ub", detail=first.strip())
-                else:
-                    m = re.search(r"SUMMARY: (.+)", seg) or re.search(r"ERROR: (.+)", seg)
-                    detail = m.group(1).strip() if m else "child exited abnormally"
-                    results[start + j] = OracleResult("crash", detail=detail)
+                results[start + j] = self._result(case, row, work_files.get(j, {}),
+                                                  work_files.get(("san", row[1]), ""))
             if stalled_at is None:
                 break
-            if stalled_at not in segments:
-                raise OracleError(f"harness died before running a case:\n{err[-2000:]}")
-            # The harness itself stopped (overall timeout or crash in the parent): skip the case.
             results[start + stalled_at] = OracleResult(
-                "hang" if rc is None else "crash", detail="harness stopped"
-            )
+                "hang" if rc is None else "crash", detail="harness stopped")
             start += stalled_at + 1
         return [r if r is not None else OracleResult("crash", detail="not run") for r in results]
 
-    def _exec(self, exe: Path, chunk: Sequence[tuple[Any, ...]]) -> tuple[str, str, int | None]:
-        lines = [
-            " ".join(encode(p.ctype, v) for p, v in zip(self.fn.params, c, strict=True))
-            for c in chunk
-        ]
-        env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "ASAN_OPTIONS": "detect_leaks=0:allocator_may_return_null=1:symbolize=0",
-            "UBSAN_OPTIONS": "print_stacktrace=0:symbolize=0",
-            "CM_CASE_TIMEOUT_MS": str(int(self.timeout * 1000)),
-        }
+    def _result(self, case: Case, row: tuple[str, int, str], files: dict[str, bytes],
+                san: str) -> OracleResult:
+        kind, _pid, rest = row
+        if kind == "hang":
+            return OracleResult("hang", detail="timed out")
+        if kind == "fail":
+            m = re.search(r"runtime error: (.+)", san)
+            if m:
+                return OracleResult("ub", detail=m.group(1).strip()[:300])
+            m = re.search(r"SUMMARY: (.+)", san) or re.search(r"ERROR: (.+)", san)
+            return OracleResult("crash", detail=(m.group(1).strip() if m else
+                                                 "child exited abnormally")[:300])
+        toks = rest.split()
+        if self.spec.needs_io:
+            toks += [files.get("o", b"").hex() or "-", files.get("e", b"").hex() or "-"]
+        obs = decode_observation(self.spec, case, toks)
+        value = None
+        if self.spec.ret is not None:
+            n = len(leaves(self.spec.ret, "return"))
+            from ..vtypes import unflatten
+
+            value = unflatten(self.spec.ret, [leaf.value for leaf in obs[:n]])[0]
+        return OracleResult("ok", value, observation=tuple(obs))
+
+    def _exec(self, exe: Path, chunk: Sequence[Case]
+              ) -> tuple[dict[int, tuple[str, int, str]], dict[Any, Any], int | None]:
+        lines = [encode_case(self.spec, c) or "-" for c in chunk]
         overall = 60 + 0.3 * len(chunk)
         with tempfile.TemporaryDirectory(prefix="crossmatch-run-") as tmp:
             work = Path(tmp).resolve()
-            (work / "in").write_text("\n".join(lines) + "\n")
-            argv = [str(exe)]
+            (work / "cases").write_text("\n".join(lines) + "\n")
+            san = work / "san"
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "ASAN_OPTIONS": f"detect_leaks=0:allocator_may_return_null=1:symbolize=0:"
+                                f"log_path={san}",
+                "UBSAN_OPTIONS": f"print_stacktrace=0:symbolize=0:log_path={san}",
+                "CM_CASE_TIMEOUT_MS": str(int(self.timeout * 1000)),
+            }
+            argv = [str(exe), str(work / "cases"), str(work)]
             if self.sandbox:
                 profile = work / "profile.sb"
                 profile.write_text(_SANDBOX_PROFILE.format(work=str(work)))
                 argv = ["sandbox-exec", "-f", str(profile), *argv]
-            with open(work / "in") as fin, open(work / "out", "w") as fout, \
-                    open(work / "err", "w") as ferr:
-                proc = subprocess.Popen(argv, stdin=fin, stdout=fout, stderr=ferr, env=env,
-                                        cwd=work)
+            with open(work / "out", "w") as fout, open(work / "err", "w") as ferr:
+                proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=fout,
+                                        stderr=ferr, env=env, cwd=work)
                 try:
                     rc: int | None = proc.wait(timeout=overall)
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
                     rc = None
-            return (
-                (work / "out").read_text(errors="replace"),
-                (work / "err").read_text(errors="replace"),
-                rc,
-            )
+            rows = self._parse_rows((work / "out").read_text(errors="replace"))
+            files: dict[Any, Any] = {}
+            for j, (kind, pid, _) in rows.items():
+                if kind == "fail":
+                    files[("san", pid)] = _read_san(san, pid)
+                if self.spec.needs_io and kind == "ok":
+                    files[j] = {k: _read(work / f"{k}.{j}") for k in ("o", "e")}
+            if not rows and (work / "err").exists():
+                err = (work / "err").read_text(errors="replace")
+                if err.strip():
+                    raise OracleError(f"harness failed before running a case:\n{err[-2000:]}")
+            return rows, files, rc
 
     @staticmethod
-    def _parse_stdout(out: str) -> dict[int, tuple[str, str]]:
-        rows: dict[int, tuple[str, str]] = {}
+    def _parse_rows(out: str) -> dict[int, tuple[str, int, str]]:
+        rows: dict[int, tuple[str, int, str]] = {}
         for ln in out.splitlines():
-            parts = ln.split(None, 2)
-            if len(parts) >= 2 and parts[0].isdigit() and parts[1] in ("ok", "fail", "hang"):
-                rows[int(parts[0])] = (parts[1], parts[2] if len(parts) == 3 else "")
+            parts = ln.split(" ", 3)
+            if len(parts) >= 3 and parts[0].isdigit() and parts[1] in ("ok", "fail", "hang"):
+                rows[int(parts[0])] = (parts[1], int(parts[2]), parts[3] if len(parts) > 3 else "")
         return rows
 
-    @staticmethod
-    def _parse_stderr(err: str) -> dict[int, str]:
-        segments: dict[int, str] = {}
-        for part in err.split(_MARK)[1:]:
-            head, _, rest = part.partition("\n")
-            if head.strip().isdigit():
-                segments[int(head)] = rest
-        return segments
+
+def _read(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return b""
+
+
+def _read_san(base: Path, pid: int) -> str:
+    try:
+        return Path(f"{base}.{pid}").read_text(errors="replace")
+    except OSError:
+        return ""

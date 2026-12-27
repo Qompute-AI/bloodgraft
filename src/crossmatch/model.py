@@ -187,6 +187,9 @@ class CFunction:
     globals_used: tuple[str, ...] = ()
     needs_globals: bool = False
     globals_t: Any = None  # vtypes.StructT for the file's Globals, when needs_globals
+    # C initial values of the Globals fields, and the fields that are `const` in C.
+    global_inits: Any = dc.field(default=None, compare=False, hash=False, repr=False)
+    const_globals: tuple[str, ...] = ()
     # Constant tables (`static const T name[N]`) read here.
     tables: tuple[str, ...] = ()
     # I/O through stdio, directly or through a ported callee.

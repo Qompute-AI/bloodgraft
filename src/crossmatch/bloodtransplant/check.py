@@ -1,18 +1,23 @@
-"""The differential check: does the port agree with C wherever C is defined?"""
+"""The differential check: does the port agree with C wherever C is defined?
+
+Both sides produce an observation for every case (`codec`): the return value, every
+mutable parameter and every global after the call, and stdout and stderr. A port is
+accepted only if every observation matches on every case for which C is defined.
+"""
 
 from __future__ import annotations
 
 import dataclasses as dc
-import math
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from ..model import CFunction
 from .candidate import Candidate, CandidateError
-from .inputs import generate_inputs
+from .codec import Case, FnSpec, decode_observation, encode_case, first_difference, \
+    observation_key, render_case, render_leaf
+from .inputs import generate_cases
 from .oracle import Oracle, OracleError
-from .values import magnitude, render, same
 
 MATCHED = "matched"
 DIFFERS = "differs"
@@ -30,31 +35,35 @@ class CheckConfig:
     defines: tuple[str, ...] = ()
     sandbox: bool | None = None
     float_ulps: int = 0  # 0 = bit-exact; N allows N units in the last place
-    # function -> parameter -> inclusive (low, high); see `generate_inputs(ranges=...)`
+    # function -> parameter -> inclusive (low, high); length parameters included
     domains: dict[str, dict[str, tuple[float, float]]] = dc.field(default_factory=dict)
 
 
 @dc.dataclass(frozen=True)
 class Counterexample:
-    function: CFunction
-    args: tuple[Any, ...]
-    expected: Any
-    got: Any = None
+    spec: FnSpec
+    case: Case
+    at: str = ""  # label of the first differing part, e.g. `out[3]`, `g.counter`, `stdout`
+    expected: str = ""
+    got: str = ""
     trap: str = ""
 
+    @property
+    def function(self) -> str:
+        return self.spec.name
+
     def render(self) -> str:
-        args = ", ".join(
-            render(p.ctype, v) for p, v in zip(self.function.params, self.args, strict=True)
-        )
-        return f"{self.function.name}({args})"
+        return render_case(self.spec, self.case)
 
     def to_dict(self) -> dict[str, Any]:
-        t = self.function.ret
-        return {
-            "call": self.render(),
-            "expected": render(t, self.expected),
-            "got": self.trap or render(t, self.got),
-        }
+        return {"call": self.render(), "at": self.at, "expected": self.expected,
+                "got": self.trap or self.got}
+
+    def describe(self) -> str:
+        if self.trap:
+            return f"{self.render()}: C returns normally, the Blood port {self.trap}"
+        where = f" in `{self.at}`" if self.at and self.at != "return" else ""
+        return f"{self.render()}{where}: C gives {self.expected}, the Blood port gave {self.got}"
 
 
 @dc.dataclass(frozen=True)
@@ -82,6 +91,18 @@ class Verdict:
         return d
 
 
+def _size(spec: FnSpec, case: Case) -> tuple[int, float]:
+    """How large a case is, to pick the smallest counterexample: elements, then magnitude."""
+    toks = encode_case(spec, case).split()
+    total = 0.0
+    for t in toks:
+        try:
+            total += abs(int(t))
+        except ValueError:
+            total += len(t)
+    return len(toks), total
+
+
 def check_function(
     fn: CFunction,
     source: Path | str,
@@ -89,19 +110,18 @@ def check_function(
     config: CheckConfig | None = None,
 ) -> Verdict:
     cfg = config or CheckConfig()
+    if not fn.portable:
+        return Verdict(fn.name, ERROR, reason="function is blocked: "
+                       + ", ".join(b.code for b in fn.blockers), seed=cfg.seed)
     try:
         candidate.prepare()
     except CandidateError as exc:
         return Verdict(fn.name, ERROR, reason=str(exc), seed=cfg.seed)
-    if not fn.portable:
-        return Verdict(fn.name, ERROR, reason="function is blocked: "
-                       + ", ".join(b.code for b in fn.blockers), seed=cfg.seed)
 
-    dom = cfg.domains.get(fn.name, {})
-    cases = generate_inputs(
-        [p.ctype for p in fn.params], seed=cfg.seed, n_random=cfg.n_random,
-        ranges=[dom.get(p.name) for p in fn.params],
-    )
+    spec = FnSpec.of(fn)
+    cases = generate_cases(spec, seed=cfg.seed, n_random=cfg.n_random,
+                           domains=cfg.domains.get(fn.name, {}),
+                           global_inits=fn.global_inits or {})
     try:
         oracle = Oracle(fn, Path(source), cfg.include_dirs, cfg.defines, cfg.timeout, cfg.sandbox)
         results = oracle.run(cases)
@@ -117,7 +137,7 @@ def check_function(
         "hangs": sum(r.status == "hang" for r in results),
         "seed": cfg.seed,
     }
-    distinct = {repr(_canon(fn, r.value)) for _, r in usable}
+    distinct = {observation_key(r.observation) for _, r in usable}
     base["distinct_results"] = len(distinct)
 
     if len(usable) < cfg.min_usable:
@@ -130,12 +150,21 @@ def check_function(
         if res.status == "skipped":
             continue
         if res.status in ("trap", "crash", "hang"):
-            bad.append(Counterexample(fn, case, expect.value, trap=res.detail or res.status))
-        elif not same(fn.ret, expect.value, res.value, cfg.float_ulps):
-            bad.append(Counterexample(fn, case, expect.value, res.value))
+            what = {"trap": "trapped", "crash": "crashed", "hang": "did not return"}[res.status]
+            detail = f" ({res.detail})" if res.detail else ""
+            bad.append(Counterexample(spec, case, trap=f"{what}{detail}"))
+            continue
+        try:
+            obs = decode_observation(spec, case, res.tokens)
+        except ValueError as exc:
+            bad.append(Counterexample(spec, case, trap=f"answered malformed data ({exc})"))
+            continue
+        i = first_difference(expect.observation, obs, cfg.float_ulps)
+        if i is not None:
+            bad.append(Counterexample(spec, case, expect.observation[i].label,
+                                      render_leaf(expect.observation[i]), render_leaf(obs[i])))
     if bad:
-        best = min(bad, key=lambda b: sum(
-            magnitude(p.ctype, v) for p, v in zip(fn.params, b.args, strict=True)))
+        best = min(bad, key=lambda b: _size(spec, b.case))
         kind = "failed (" + best.trap + ")" if best.trap else "returned a different value"
         return Verdict(fn.name, DIFFERS, f"{len(bad)} of {len(usable)} usable inputs differ; "
                        f"port {kind} on {best.render()}", mismatches=len(bad),
@@ -144,12 +173,6 @@ def check_function(
         return Verdict(fn.name, UNPROVEN, "C gave the same answer on every usable input, "
                        "so agreeing proves nothing", **base)
     return Verdict(fn.name, MATCHED, f"agrees with C on {len(usable)} inputs", **base)
-
-
-def _canon(fn: CFunction, v: Any) -> Any:
-    if fn.ret.kind == "float":
-        return "nan" if v != v else (v, math.copysign(1.0, v))
-    return v
 
 
 def check_many(
