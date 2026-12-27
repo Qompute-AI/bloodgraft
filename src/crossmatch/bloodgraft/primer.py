@@ -43,7 +43,8 @@ the result; you get their messages back if you are wrong.
 - `&&` and `||` work on `bool`. A comparison is a `bool`, not an `int`: where C returns an
   `int` from a comparison, write `if a < b {{ 1i32 }} else {{ 0i32 }}`.
 - Loops: `while cond {{ ... }}` with `let` variables, or
-  `loop (i: u64 = 0u64, acc: u64 = 0u64) {{ if i > n {{ break acc }} continue(i + 1u64, acc + i) }}`.
+  `loop (i: u64 = 0u64, acc: u64 = 0u64) {{ if i > n {{ break acc }}
+  continue(i + 1u64, acc + i) }}`.
   A `loop` needs `break` or `return`. There is no `for (;;)` and no `goto`.
 - Call another ported function by its plain name, for example `abs32(x)`.
 

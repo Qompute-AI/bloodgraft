@@ -58,6 +58,7 @@ class _Translator:
     def __init__(self, fn: CFunction) -> None:
         self.fn = fn
         self.params = {p.name for p in fn.params}
+        self.constants = {name: (t, v) for name, t, v in fn.constants}
 
     # -- statements ----------------------------------------------------------------------
     def function_body(self) -> str:
@@ -126,6 +127,9 @@ class _Translator:
             ref = n.get("referencedDecl", {})
             if ref.get("kind") == "ParmVarDecl" and ref["name"] in self.params:
                 return blood_ident(ref["name"]), self.scalar(node_ctype(n))
+            if ref.get("kind") == "VarDecl" and ref.get("name") in self.constants:
+                t, v = self.constants[ref["name"]]
+                return f"{v}{t}", t
             raise Unsupported(f"reference to {ref.get('kind')} `{ref.get('name')}`")
         if kind == "BinaryOperator":
             return self.binary(n)

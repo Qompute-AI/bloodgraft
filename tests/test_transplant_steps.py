@@ -26,7 +26,8 @@ def _fixture(ctx, fixtures, name):
 def _port(ctx, fixtures, tmp_path, name):
     out = tmp_path / (name.replace(".c", "") + ".dylib")
     subprocess.run(
-        ["clang", "-shared", "-fPIC", "-O1", "-ffp-contract=off", "-o", str(out), str(fixtures / "ports" / name)],
+        ["clang", "-shared", "-fPIC", "-O1", "-ffp-contract=off", "-o", str(out),
+         str(fixtures / "ports" / name)],
         check=True,
     )
     ctx["lib"] = out

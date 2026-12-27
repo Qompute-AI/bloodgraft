@@ -70,3 +70,20 @@ def test_const_never_changes_the_blood_type(text, const):
     base = parse_ctype(text)
     other = parse_ctype(("const " + text) if const else text)
     assert base.blood == other.blood
+
+
+def test_only_literal_const_integers_can_be_inlined(tmp_path):
+    from crossmatch.bloodtyping import scan_file
+
+    src = tmp_path / "c.c"
+    src.write_text(
+        "static const int A = -3;\nconst unsigned B = 7u;\nint g = 4;\n"
+        "const int C = 2 * 3;\nint fa(int x) { return x + A; }\n"
+        "unsigned fb(unsigned x) { return x + B; }\nint fg(int x) { return x + g; }\n"
+        "int fc(int x) { return x + C; }\n"
+    )
+    rep = scan_file(src)
+    assert rep.function("fa").constants == (("A", "i32", -3),)
+    assert rep.function("fb").constants == (("B", "u32", 7),)
+    assert "global-state" in [b.code for b in rep.function("fg").blockers]
+    assert "global-state" in [b.code for b in rep.function("fc").blockers]

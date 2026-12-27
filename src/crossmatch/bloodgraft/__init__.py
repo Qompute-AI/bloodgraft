@@ -4,6 +4,7 @@ from .loop import (
     Attempt,
     CommandDrafter,
     Drafter,
+    DrafterError,
     DraftRequest,
     Feedback,
     Judge,
@@ -21,8 +22,8 @@ from .rules import Draft, Unsupported, draft_function
 
 __all__ = [
     "PRIMER", "PRIMER_VERSION", "TYPE_TABLE",
-    "Attempt", "CommandDrafter", "Draft", "DraftRequest", "Drafter", "Feedback", "Judge",
-    "Judgement", "LoopOutcome", "OpenAICompatDrafter", "PortPackage", "RuleDrafter",
+    "Attempt", "CommandDrafter", "Draft", "DraftRequest", "Drafter", "DrafterError", "Feedback",
+    "Judge", "Judgement", "LoopOutcome", "OpenAICompatDrafter", "PortPackage", "RuleDrafter",
     "ScriptedDrafter", "Unsupported", "draft_function", "extract_body", "render_function",
     "run_loop",
 ]

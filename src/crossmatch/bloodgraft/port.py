@@ -184,7 +184,8 @@ class PortPackage:
         entry.update(extra)
 
     def save(self) -> None:
-        (self.root / MANIFEST).write_text(json.dumps(self.manifest, indent=2, sort_keys=True) + "\n")
+        text = json.dumps(self.manifest, indent=2, sort_keys=True)
+        (self.root / MANIFEST).write_text(text + "\n")
 
 
 def _read_manifest(root: Path) -> dict[str, Any] | None:

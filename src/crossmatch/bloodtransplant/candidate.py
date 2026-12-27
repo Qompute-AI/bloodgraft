@@ -11,6 +11,7 @@ failing input, not as a dead Crossmatch.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses as dc
 import json
 import select
@@ -69,10 +70,8 @@ class _Worker:
             self.proc.kill()
         self.proc.wait()
         for f in (self.inp, self.out):
-            try:
+            with contextlib.suppress(OSError):
                 f.close()
-            except OSError:
-                pass
 
 
 class DylibCandidate:

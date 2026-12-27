@@ -15,7 +15,11 @@ from typing import Any
 _LONG_BITS = ctypes.sizeof(ctypes.c_long) * 8
 
 BLOOD_KEYWORDS = frozenset(
-    ["fn", "let", "if", "else", "match", "for", "while", "loop", "return", "type", "struct", "enum", "test", "pub", "priv", "move", "mut", "is", "in", "break", "continue", "fail", "needs", "fails", "from", "where", "requires", "ensures", "namespace", "linear", "true", "false", "self", "region", "recur", "trait", "impl", "layer", "service", "provide", "defer", "errdefer", "try", "catch", "assert"]
+    """
+    fn let if else match for while loop return type struct enum test pub priv move mut is in
+    break continue fail needs fails from where requires ensures namespace linear true false
+    self region recur trait impl layer service provide defer errdefer try catch assert
+    """.split()
 )
 
 
@@ -151,6 +155,8 @@ class CFunction:
     features: tuple[str, ...] = ()
     complexity: int = 1
     unsigned_arith: bool = False
+    # C `const` integer globals the body reads: (name, Blood type, value)
+    constants: tuple[tuple[str, str, int], ...] = ()
     ast: dict[str, Any] | None = dc.field(default=None, repr=False, compare=False)
 
     @property
@@ -192,4 +198,5 @@ class CFunction:
             "blockers": [b.to_dict() for b in self.blockers],
             "features": list(self.features),
             "complexity": self.complexity,
+            "constants": [{"name": n, "blood": t, "value": v} for n, t, v in self.constants],
         }

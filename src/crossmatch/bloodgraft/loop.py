@@ -59,6 +59,10 @@ class DraftRequest:
         ]
         if fn.unsigned_arith:
             parts.append("The wrapper already has `@overflow(wrap)`: unsigned arithmetic wraps.\n")
+        if fn.constants:
+            rows = "\n".join(f"- `{n}` is `{v}{t}`" for n, t, v in fn.constants)
+            parts.append("It reads these C constants. Blood has no such names: write the "
+                         f"values as typed literals.\n{rows}\n")
         if self.callees:
             sigs = "\n".join(self.callees.values())
             parts.append(f"Already ported, callable by name:\n```blood\n{sigs}\n```\n")
@@ -80,6 +84,10 @@ class DraftRequest:
 
 class Drafter(Protocol):
     def propose(self, request: DraftRequest) -> str | None: ...
+
+
+class DrafterError(RuntimeError):
+    """The drafter could not answer (server down, timeout). Counts as a failed attempt."""
 
 
 # -- drafters ---------------------------------------------------------------------------
@@ -132,8 +140,10 @@ class OpenAICompatDrafter:
         model: str = "local",
         api_key: str | None = None,
         temperature: float = 0.0,
-        timeout: float = 300.0,
+        timeout: float = 900.0,
         allow_remote: bool = False,
+        max_tokens: int | None = 4096,
+        template_kwargs: dict[str, Any] | None = None,
     ) -> None:
         host = urlparse(base_url).hostname or ""
         if not allow_remote and not _is_loopback(host):
@@ -145,17 +155,32 @@ class OpenAICompatDrafter:
         self.api_key = api_key
         self.temperature = temperature
         self.timeout = timeout
+        self.max_tokens = max_tokens
+        self.template_kwargs = dict(template_kwargs or {})
 
     def propose(self, request: DraftRequest) -> str | None:
-        body = json.dumps({"model": self.model, "messages": request.messages(),
-                           "temperature": self.temperature}).encode()
-        req = urllib.request.Request(f"{self.base_url}/v1/chat/completions", data=body,
+        payload: dict[str, Any] = {"model": self.model, "messages": request.messages(),
+                                   "temperature": self.temperature}
+        if self.max_tokens:
+            payload["max_tokens"] = self.max_tokens
+        if self.template_kwargs:
+            # llama-server hands these to the model's Jinja chat template, for example
+            # Muse Glimmer's `reasoning_strength` (low | medium | high).
+            payload["chat_template_kwargs"] = self.template_kwargs
+        req = urllib.request.Request(f"{self.base_url}/v1/chat/completions",
+                                     data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"})
         if self.api_key:
             req.add_header("Authorization", f"Bearer {self.api_key}")
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310
-            data = json.load(resp)
-        return data["choices"][0]["message"]["content"]
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310
+                data = json.load(resp)
+        except (OSError, ValueError) as exc:  # timeouts, refused connections, bad JSON
+            raise DrafterError(f"model server error: {exc}") from exc
+        try:
+            return data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise DrafterError(f"unexpected model reply: {str(data)[:300]}") from exc
 
 
 def _is_loopback(host: str) -> bool:
@@ -320,7 +345,14 @@ def run_loop(
     previous = package.body(fn.name)
     for n in range(1, max_attempts + 1):
         req = DraftRequest(fn, callees or {}, tuple(history), n)
-        raw = drafter.propose(req)
+        try:
+            raw = drafter.propose(req)
+        except DrafterError as exc:
+            att = Attempt(n, None, "draft", False, str(exc))
+            attempts.append(att)
+            if on_attempt:
+                on_attempt(att)
+            continue
         if raw is None:
             if not attempts:
                 return LoopOutcome(fn.name, "no-proposal", ())
@@ -336,9 +368,11 @@ def run_loop(
             att = Attempt(n, body, j.stage, j.ok, j.feedback,
                           j.verdict.to_dict() if j.verdict else None)
             if j.ok:
-                package.set_status(fn.name, "verified", verdict=att.verdict)
-                package.save()
+                package.write_function(fn, body, "verified")
                 attempts.append(att)
+                package.set_status(fn.name, "verified", verdict=att.verdict,
+                                   attempts=[a.to_dict() for a in attempts])
+                package.save()
                 if on_attempt:
                     on_attempt(att)
                 return LoopOutcome(fn.name, "verified", tuple(attempts))
@@ -349,7 +383,8 @@ def run_loop(
     # Failed: put back what was there (a stub or an earlier draft) so the package still builds.
     package.write_function(fn, previous, "stub" if previous is None else "drafted",
                            note=f"loop exhausted after {len(attempts)} attempts")
-    package.set_status(fn.name, "differs" if _last_differs(attempts) else package.status(fn.name))
+    package.set_status(fn.name, "differs" if _last_differs(attempts) else package.status(fn.name),
+                       attempts=[a.to_dict() for a in attempts])
     package.save()
     return LoopOutcome(fn.name, "exhausted", tuple(attempts))
 

@@ -31,9 +31,9 @@ def test_exact_drafts_for_the_simplest_functions(report, name, body):
 
 
 def test_comparison_returned_as_int_becomes_an_if_expression(report):
-    fn = report.function("below_limit")
-    d = draft_function(fn)
-    assert not d.ok  # reads a global constant: left for the model
+    body = draft_function(report.function("below_limit")).body
+    assert body.startswith("if (x < ")
+    assert body.endswith("{ 1i32 } else { 0i32 }")
 
 
 def test_ternary_and_early_returns_become_if_expressions(report):
@@ -128,3 +128,69 @@ def test_remote_model_servers_need_explicit_consent():
     with pytest.raises(ValueError, match="loopback"):
         OpenAICompatDrafter("https://api.example.com")
     OpenAICompatDrafter("https://api.example.com", allow_remote=True)
+
+
+def test_an_unreachable_model_server_is_a_drafter_error(report):
+    from crossmatch.bloodgraft import DrafterError
+
+    d = OpenAICompatDrafter("http://127.0.0.1:9", timeout=2)
+    with pytest.raises(DrafterError, match="model server error"):
+        d.propose(DraftRequest(report.function("gcd"), {}))
+
+
+def test_a_drafter_error_is_a_failed_attempt_not_a_crash(report, tmp_path):
+    from crossmatch.bloodgraft import DrafterError, PortPackage, run_loop
+
+    class Down:
+        def propose(self, request):
+            raise DrafterError("model server error: timed out")
+
+    pkg = PortPackage.prime(report, tmp_path / "port", "0.0.25")
+    out = run_loop(report.function("gcd"), pkg, Down(), judge=None, max_attempts=2)
+    assert out.status == "exhausted"
+    assert [a.stage for a in out.attempts] == ["draft", "draft"]
+    assert pkg.status("gcd") == "stub"
+    assert "assert false" in pkg.file_for("gcd").read_text()
+
+
+def test_const_globals_are_recorded_with_their_values(report):
+    fn = report.function("below_limit")
+    assert fn.portable
+    assert fn.constants == (("LIMIT", "i32", 10),)
+
+
+def test_rules_inline_const_globals_as_typed_literals(report):
+    assert draft_function(report.function("below_limit")).body == (
+        "if (x < 10i32) { 1i32 } else { 0i32 }"
+    )
+
+
+def test_the_prompt_gives_the_model_the_value_of_each_constant(report):
+    msg = DraftRequest(report.function("below_limit"), {}).user_message()
+    assert "`LIMIT` is `10i32`" in msg
+
+
+def test_template_kwargs_reach_the_server_payload(monkeypatch, report):
+    import io
+    import json as _json
+
+    import crossmatch.bloodgraft.loop as loop
+
+    seen = {}
+
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout):
+        seen.update(_json.loads(req.data))
+        return Resp(b'{"choices": [{"message": {"content": "x"}}]}')
+
+    monkeypatch.setattr(loop.urllib.request, "urlopen", fake_urlopen)
+    d = OpenAICompatDrafter(template_kwargs={"reasoning_strength": "low"}, max_tokens=512)
+    assert d.propose(DraftRequest(report.function("gcd"), {})) == "x"
+    assert seen["chat_template_kwargs"] == {"reasoning_strength": "low"}
+    assert seen["max_tokens"] == 512

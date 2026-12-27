@@ -108,7 +108,8 @@ def _manifest(ctx):
 def _judge(ctx, blood_bin):
     tc = Toolchain.find(blood_bin)
     assert tc is not None
-    return Judge(tc, ctx["pkg"], ctx["path"], CheckConfig(seed=3, timeout=2, domains={"fib": {"n": (0, 25)}}))
+    cfg = CheckConfig(seed=3, timeout=2, domains={"fib": {"n": (0, 25)}})
+    return Judge(tc, ctx["pkg"], ctx["path"], cfg)
 
 
 @when("I graft every function by rule and verify against C")

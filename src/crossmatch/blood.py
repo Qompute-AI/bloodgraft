@@ -16,6 +16,7 @@ import subprocess
 from pathlib import Path
 
 SUPPORTED_VERSION = "0.0.25"
+_RACE = "superseded by a newer owner"
 
 
 class BloodError(RuntimeError):
@@ -68,8 +69,20 @@ class Toolchain:
         )
 
     def check(self, package: Path) -> CheckResult:
-        """Type-check and ownership-check a package (`blood --json check`)."""
-        proc = self._run(["--json", "check"], Path(package))
+        """Type-check and ownership-check a package (`blood --json check`).
+
+        Blood 0.0.25 sometimes reports `source was superseded by a newer owner` when a check
+        overlaps another blood process on the same cache. That is not a verdict on the code,
+        so the check is retried.
+        """
+        for _ in range(3):
+            result = self._check_once(Path(package))
+            if result.ok or not any(_RACE in d for d in result.diagnostics):
+                return result
+        return result
+
+    def _check_once(self, package: Path) -> CheckResult:
+        proc = self._run(["--json", "check"], package)
         for line in reversed(proc.stdout.strip().splitlines()):
             try:
                 data = json.loads(line)
@@ -92,6 +105,12 @@ class Toolchain:
             Path(package),
         )
         text = (proc.stdout + proc.stderr).strip()
+        if (proc.returncode != 0 or not lib.exists()) and _RACE in text:
+            proc = self._run(
+                ["build", ".", "--emit", "cdylib", "--emit-header", str(header), "-o", str(lib)],
+                Path(package),
+            )
+            text = (proc.stdout + proc.stderr).strip()
         if proc.returncode != 0 or not lib.exists():
             return BuildResult(False, None, None, text)
         return BuildResult(True, lib, header, text)

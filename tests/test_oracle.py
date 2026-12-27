@@ -171,7 +171,8 @@ def test_oracle_can_call_static_functions(fixtures, arith_report):
 
 def test_float_tolerance_is_counted_in_ulps_not_decimals():
     one = 1.0
-    nxt = struct.unpack("<d", struct.pack("<Q", struct.unpack("<Q", struct.pack("<d", one))[0] + 1))[0]
+    bits = struct.unpack("<Q", struct.pack("<d", one))[0]
+    nxt = struct.unpack("<d", struct.pack("<Q", bits + 1))[0]
     assert not same(F64, one, nxt)
     assert same(F64, one, nxt, ulps=1)
     assert not same(F64, one, 1.0 + 1e-9, ulps=1)

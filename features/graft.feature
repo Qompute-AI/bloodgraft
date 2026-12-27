@@ -56,9 +56,11 @@ Feature: BloodGraft writes the Blood side of a port
     When I prime a port package
     And I graft every function by rule and verify against C
     Then the status of "add32" is "verified"
+    And the file for "add32" contains "status=verified"
     And the status of "abs32" is "verified"
     And the status of "dist32" is "verified"
     And the status of "fib" is "verified"
+    And the status of "below_limit" is "verified"
     And the status of "gcd" is "stub"
 
   @blood
