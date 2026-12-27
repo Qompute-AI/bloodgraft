@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crossmatch: verified C-to-Blood porting · Qompute AI</title>
+<meta name="description" content="Crossmatch ports C functions to Blood and keeps only the ports that agree with a sanitized C oracle. Models propose; the compiler and the oracle decide.">
+<link rel="icon" href="qompute-ai-logo.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="https://github.com/Qompute-AI"><img src="qompute-ai-logo.png" alt="" width="36" height="36"><span>Qompute AI</span></a>
+  <nav>
+    <a href="#how">How it works</a>
+    <a href="#rigor">Rigor</a>
+    <a href="#models">Models</a>
+    <a href="#corpus">Corpus</a>
+    <a class="gh" href="https://github.com/Qompute-AI/bloodgraft">GitHub</a>
+  </nav>
+</header>
+
+<main>
+<section class="hero">
+  <p class="eyebrow">Open source · MIT · early</p>
+  <h1>Crossmatch</h1>
+  <p class="lede">Verified C-to-Blood porting, one function at a time. A sanitized C oracle and the Blood compiler decide. Models only propose.</p>
+  <pre class="term"><code><span class="p">$</span> crossmatch scan arith.c
+<span class="ok">portable</span>  gcd         fn gcd(a: u32, b: u32) -> u32
+<span class="no">blocked </span>  bump        global-state: reads or writes `g_counter`
+17 of 22 functions can be ported.
+<span class="p">$</span> crossmatch draft arith.c port/
+16 of 17 portable functions are verified.
+<span class="p">$</span> crossmatch loop arith.c port/ --model-url http://127.0.0.1:8080
+gcd   <span class="ok">verified</span> after 1 attempt   <span class="dim"># Muse Glimmer, 467 inputs agree with C</span></code></pre>
+  <p class="cta"><a class="btn" href="https://github.com/Qompute-AI/bloodgraft">Get the code</a><a class="btn ghost" href="https://github.com/Qompute-AI/bloodgraft/blob/main/docs/design.md">Read the design</a></p>
+</section>
+
+<section id="how">
+  <h2>Three steps, named for a transfusion</h2>
+  <div class="cards">
+    <article>
+      <h3><span class="tag">bloodtyping</span>Typing</h3>
+      <p>Reads the clang AST, maps every C type to a fixed-width Blood type and says, per function, whether it can be ported and why not. It also builds the behavior graph: call edges, recursion and the order to port in.</p>
+    </article>
+    <article>
+      <h3><span class="tag">bloodgraft</span>Graft</h3>
+      <p>Writes the Blood body. Mechanical functions are drafted by rule. A language model writes the rest in a loop, where each rejection comes back to it as the compiler's diagnostic or the smallest failing input.</p>
+    </article>
+    <article>
+      <h3><span class="tag">bloodtransplant</span>Transplant</h3>
+      <p>Proves the graft against the original C, then generates proxies that keep the C symbol and signature. Callers reach Blood unchanged, and one environment variable switches back to C.</p>
+    </article>
+  </div>
+</section>
+
+<section id="rigor">
+  <h2>What "verified" means</h2>
+  <ul class="checks">
+    <li><b>C is the specification.</b> The original function is compiled with AddressSanitizer and UndefinedBehaviorSanitizer and run on generated inputs: type boundaries first, then seeded random values with ties.</li>
+    <li><b>Undefined behavior is never held against a port.</b> Overflow, bad shifts, division by zero, bad float conversion and out-of-bounds reads are detected and skipped. Each input runs in a fresh forked child, so no report is lost to de-duplication.</li>
+    <li><b>Results are compared bit for bit.</b> Floats are compared as IEEE-754 bit patterns, so <code>-0.0</code> differs from <code>0.0</code>.</li>
+    <li><b>Constant answers prove nothing.</b> If C always returns the same value, the verdict is <i>unproven</i>.</li>
+    <li><b>Ports run out of process.</b> A crash or a hang is a failing input, not a dead checker.</li>
+    <li><b>Nothing unverified ships.</b> A port that fails stays a trapping stub, and the proxy only routes verified functions.</li>
+  </ul>
+</section>
+
+<section id="models">
+  <h2>Any model, on your machine</h2>
+  <p>Crossmatch talks to any OpenAI-compatible server and refuses non-loopback servers unless told otherwise, because prompts contain your source. The default deployment serves <b>Muse Glimmer</b> (28B, <code>muse-glimmer</code> architecture) on upstream llama.cpp, pinned and built by the scripts in <code>deploy/</code>.</p>
+  <table>
+    <tr><th>M4 Max, Metal</th><th></th></tr>
+    <tr><td>Generation</td><td>11 to 13 tokens/s</td></tr>
+    <tr><td><code>gcd</code> at reasoning <i>medium</i></td><td>360 tokens, 30 s, verified on the first attempt</td></tr>
+  </table>
+</section>
+
+<section id="corpus">
+  <h2>Corpora for small models</h2>
+  <p>Every verified port becomes a training record with the Blood primer as its system message, so a model that has never seen Blood can learn from it. Rejected attempts become repair dialogues that carry the real compiler or oracle message. The behavior graph is exported for agents that plan whole files.</p>
+  <pre class="term small"><code>chat.jsonl  alpaca.jsonl  pairs.jsonl  repairs.jsonl  graph.jsonl</code></pre>
+</section>
+
+<section class="limits">
+  <h2>Honest limits</h2>
+  <p>Blood is pre-alpha (tested with 0.0.25), and so is Crossmatch. Only scalar functions are supported today. Agreement on generated inputs is strong evidence, not a proof. The oracle runs the C under test inside a sandbox, so use it on code you trust.</p>
+</section>
+</main>
+
+<footer>
+  <img src="qompute-ai-logo.png" alt="" width="28" height="28">
+  <span>© 2026 Qompute AI · MIT · Blood is by Anomaly, llama.cpp by ggml-org; neither is affiliated.</span>
+</footer>
+</body>
+</html>
