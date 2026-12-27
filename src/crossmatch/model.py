@@ -133,18 +133,41 @@ class Blocker:
 
 @dc.dataclass(frozen=True)
 class Param:
+    """One C parameter. `ctype` is its C type as written; `shape` says how it is passed
+    (a `crossmatch.vtypes.Shape`), or is None when it has no supported shape."""
+
     name: str
     ctype: CType
+    shape: Any = None
+
+    @property
+    def blood_name(self) -> str:
+        return blood_ident(self.name)
 
     @property
     def blood_decl(self) -> str:
-        return f"{self.name}: {self.ctype.blood}"
+        if self.shape is None:
+            return f"{self.blood_name}: {self.ctype.blood}"
+        mut = "mut " if self.shape.mutable else ""
+        return f"{mut}{self.blood_name}: {self.shape.blood_type()}"
+
+    @property
+    def export_decl(self) -> str:
+        """The declaration in the `@export` wrapper: a struct passed by value is `move`."""
+        if self.shape is not None and self.shape.kind == "struct" and self.shape.mode == "value":
+            return f"move {self.blood_name}: {self.shape.blood_type()}"
+        return self.blood_decl
+
+    @property
+    def call_arg(self) -> str:
+        mut = "mut " if self.shape is not None and self.shape.mutable else ""
+        return f"{mut}{self.blood_name}"
 
 
 @dc.dataclass(frozen=True)
 class CFunction:
     name: str
-    ret: CType
+    ret: CType  # the C return type as written; for structs, see `ret_vt`
     params: tuple[Param, ...]
     file: str
     line: int
@@ -157,7 +180,24 @@ class CFunction:
     unsigned_arith: bool = False
     # C `const` integer globals the body reads: (name, Blood type, value)
     constants: tuple[tuple[str, str, int], ...] = ()
+    # Return value type: a scalar CType or a vtypes.StructT; None for `void`.
+    ret_vt: Any = "same"
+    # Mutable globals: those read or written here, and whether the function needs the
+    # Globals state at all (directly or through a ported callee).
+    globals_used: tuple[str, ...] = ()
+    needs_globals: bool = False
+    globals_t: Any = None  # vtypes.StructT for the file's Globals, when needs_globals
+    # Constant tables (`static const T name[N]`) read here.
+    tables: tuple[str, ...] = ()
+    # I/O through stdio, directly or through a ported callee.
+    needs_io: bool = False
+    reads_stdin: bool = False
+    io_calls: tuple[str, ...] = ()
     ast: dict[str, Any] | None = dc.field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.ret_vt == "same":
+            object.__setattr__(self, "ret_vt", None if self.ret.kind == "void" else self.ret)
 
     @property
     def portable(self) -> bool:
@@ -172,11 +212,46 @@ class CFunction:
         return f"cm_{self.name}"
 
     @property
-    def blood_signature(self) -> str | None:
-        if any(p.ctype.blood is None for p in self.params) or self.ret.blood is None:
+    def is_void(self) -> bool:
+        return self.ret_vt is None
+
+    @property
+    def scalar_only(self) -> bool:
+        """True for the original scalar-in, scalar-out functions."""
+        return (not self.needs_globals and not self.needs_io and self.ret_vt is not None
+                and isinstance(self.ret_vt, CType)
+                and all(p.shape is None or p.shape.kind == "scalar" for p in self.params))
+
+    def _ret_text(self) -> str | None:
+        if self.ret_vt is None:
+            return ""
+        blood = getattr(self.ret_vt, "blood", None)
+        return None if blood is None else f" -> {blood}"
+
+    def _params(self, export: bool) -> list[str] | None:
+        decls = ["mut g: Globals"] if self.needs_globals else []
+        for p in self.params:
+            if p.shape is None and p.ctype.blood is None:
+                return None
+            decls.append(p.export_decl if export else p.blood_decl)
+        return decls
+
+    def signature(self, name: str | None = None, export: bool = False) -> str | None:
+        params = self._params(export)
+        ret = self._ret_text()
+        if params is None or ret is None:
             return None
-        params = ", ".join(p.blood_decl for p in self.params)
-        return f"fn {self.blood_name}({params}) -> {self.ret.blood}"
+        needs = " needs { CIo }" if self.needs_io else ""
+        return f"fn {name or self.blood_name}({', '.join(params)}){ret}{needs}"
+
+    @property
+    def blood_signature(self) -> str | None:
+        return self.signature()
+
+    def call_args(self) -> str:
+        args = ["mut g"] if self.needs_globals else []
+        args += [p.call_arg for p in self.params]
+        return ", ".join(args)
 
     @property
     def c_signature(self) -> str:
@@ -191,7 +266,11 @@ class CFunction:
             "internal": self.internal,
             "c_signature": self.c_signature,
             "blood_signature": self.blood_signature,
-            "params": [{"name": p.name, **p.ctype.to_dict()} for p in self.params],
+            "params": [
+                {"name": p.name, **p.ctype.to_dict(),
+                 "shape": p.shape.to_dict() if p.shape is not None else None}
+                for p in self.params
+            ],
             "returns": self.ret.to_dict(),
             "calls": list(self.calls),
             "portable": self.portable,
@@ -199,4 +278,9 @@ class CFunction:
             "features": list(self.features),
             "complexity": self.complexity,
             "constants": [{"name": n, "blood": t, "value": v} for n, t, v in self.constants],
+            "globals": list(self.globals_used),
+            "needs_globals": self.needs_globals,
+            "tables": list(self.tables),
+            "needs_io": self.needs_io,
+            "io_calls": list(self.io_calls),
         }

@@ -85,5 +85,5 @@ def test_only_literal_const_integers_can_be_inlined(tmp_path):
     rep = scan_file(src)
     assert rep.function("fa").constants == (("A", "i32", -3),)
     assert rep.function("fb").constants == (("B", "u32", 7),)
-    assert "global-state" in [b.code for b in rep.function("fg").blockers]
+    assert rep.function("fg").needs_globals  # a mutable global is state, passed as Globals
     assert "global-state" in [b.code for b in rep.function("fc").blockers]

@@ -19,16 +19,23 @@ Feature: BloodTyping scans a C file and decides what can be ported
       | madd        | fn madd(a: f64, b: f64) -> f64      |
       | below_limit | fn below_limit(x: i32) -> i32       |
 
-  Scenario Outline: Functions that depend on state or memory are blocked, with the reason
+  Scenario Outline: Memory, globals and I/O get shapes instead of blockers (ADR 0005)
+    Then function "<name>" is portable
+    And its Blood signature is "<signature>"
+
+    Examples:
+      | name       | signature                                       |
+      | first_byte | fn first_byte(p: [u8]) -> i32                   |
+      | bump       | fn bump(mut g: Globals) -> i32                  |
+      | twice_bump | fn twice_bump(mut g: Globals) -> i32            |
+      | say        | fn say(x: i32) -> i32 needs { CIo }             |
+
+  Scenario Outline: Hidden state is still blocked, with the reason
     Then function "<name>" is blocked because "<code>"
 
     Examples:
-      | name       | code          |
-      | first_byte | pointer-param |
-      | bump       | global-state  |
-      | say        | external-call |
-      | next_id    | static-local  |
-      | twice_bump | calls-blocked |
+      | name    | code         |
+      | next_id | static-local |
 
   Scenario: The behavior graph orders ports so callees come first
     Then "add32" is ported before "dist32"

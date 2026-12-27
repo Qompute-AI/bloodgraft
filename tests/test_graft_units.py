@@ -53,9 +53,9 @@ def test_literals_are_typed_by_the_c_type_they_were_converted_to(report):
 
 
 def test_blocked_functions_are_not_drafted(report):
-    d = draft_function(report.function("bump"))
+    d = draft_function(report.function("next_id"))
     assert not d.ok
-    assert "global-state" in d.reason
+    assert "static-local" in d.reason
 
 
 @pytest.mark.parametrize(

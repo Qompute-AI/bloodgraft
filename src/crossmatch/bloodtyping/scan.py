@@ -1,4 +1,11 @@
-"""Turn a clang AST into `CFunction` records with portability verdicts."""
+"""Turn a clang AST into `CFunction` records with Blood shapes and portability verdicts.
+
+See ADR 0005 for the shape rules. In short: scalars pass as they are; structs by value or
+through pointers become `@repr(C)` Blood structs; pointers to scalars become slices whose
+length comes from a length parameter, constant indices, single-element use, a NUL
+terminator, or an explicit `--shape` override; mutable globals become fields of one
+`Globals` state struct; constant tables become Blood constants; stdio becomes `needs { CIo }`.
+"""
 
 from __future__ import annotations
 
@@ -6,15 +13,17 @@ import dataclasses as dc
 import hashlib
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from ..model import Blocker, CFunction, CType, Param, parse_ctype
+from ..vtypes import VT, ArrayT, Field, Shape, StructT
 from .clang import dump_ast
 from .graph import BehaviorGraph
+from .types import PointerT, TypeEnv, Unresolved
 
-_UNSIGNED_ARITH_OPS = {"+", "-", "*", "<<", "+=", "-=", "*=", "<<="}
+_UNSIGNED_ARITH_OPS = {"+", "-", "*", "<<", "+=", "-=", "*=", "<<=", "++", "--"}
 _BRANCH_KINDS = {
     "IfStmt", "ForStmt", "WhileStmt", "DoStmt", "CaseStmt", "ConditionalOperator",
 }
@@ -23,6 +32,38 @@ _FEATURE_KINDS = {
     "ConditionalOperator": "ternary", "IfStmt": "branch", "CallExpr": "call",
     "ArraySubscriptExpr": "array", "MemberExpr": "member",
 }
+_LENGTH_NAMES = re.compile(
+    r"^(n|len|length|size|sz|count|cnt|num|nbytes|nelem|nmemb|cap|capacity|max|limit)$")
+
+# stdio streams as clang sees them on Darwin and glibc.
+STDOUT_NAMES = {"__stdoutp", "stdout"}
+STDERR_NAMES = {"__stderrp", "stderr"}
+STDIN_NAMES = {"__stdinp", "stdin"}
+_STREAMS = STDOUT_NAMES | STDERR_NAMES | STDIN_NAMES
+# function -> (index of the FILE * argument or None, reads stdin)
+IO_FUNCTIONS: dict[str, tuple[int | None, bool]] = {
+    "printf": (None, False), "puts": (None, False), "putchar": (None, False),
+    "fprintf": (0, False), "fputs": (1, False), "fputc": (1, False), "putc": (1, False),
+    "fwrite": (3, False), "fflush": (0, False),
+    "getchar": (None, True), "getc": (0, True), "fgetc": (0, True),
+}
+
+
+@dc.dataclass(frozen=True)
+class GlobalVar:
+    """A file-scope variable the ports can see."""
+
+    name: str
+    vt: VT
+    const: bool
+    init: Any  # Python value (number, dict, list) or None when not a constant expression
+    static: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        from ..vtypes import blood_type
+
+        return {"name": self.name, "blood": blood_type(self.vt), "const": self.const,
+                "static": self.static}
 
 
 @dc.dataclass(frozen=True)
@@ -31,6 +72,11 @@ class ScanReport:
     sha256: str
     functions: tuple[CFunction, ...]
     graph: BehaviorGraph
+    structs: tuple[StructT, ...] = ()
+    globals_t: StructT | None = None
+    globals: tuple[GlobalVar, ...] = ()
+    tables: dict[str, tuple[ArrayT, list[Any]]] = dc.field(default_factory=dict)
+    char_signed: bool = True
 
     def function(self, name: str) -> CFunction:
         for f in self.functions:
@@ -41,12 +87,24 @@ class ScanReport:
     def portable(self) -> list[CFunction]:
         return [f for f in self.functions if f.portable]
 
+    def global_var(self, name: str) -> GlobalVar:
+        for g in self.globals:
+            if g.name == name:
+                return g
+        raise KeyError(name)
+
     def to_dict(self) -> dict[str, Any]:
+        from ..vtypes import blood_type
+
         return {
-            "schema": "crossmatch.scan/1",
+            "schema": "crossmatch.scan/2",
             "path": self.path,
             "sha256": self.sha256,
+            "char_signed": self.char_signed,
             "functions": [f.to_dict() for f in self.functions],
+            "structs": [s.to_dict() for s in self.structs],
+            "globals": [g.to_dict() for g in self.globals],
+            "tables": {n: blood_type(t) for n, (t, _) in self.tables.items()},
             "graph": self.graph.to_dict(),
             "summary": {
                 "functions": len(self.functions),
@@ -60,14 +118,14 @@ def scan_file(
     path: str | os.PathLike[str],
     include_dirs: Sequence[Path] = (),
     defines: Sequence[str] = (),
+    shapes: Mapping[str, str] | None = None,
 ) -> ScanReport:
+    """Scan one C file. `shapes` maps `FUNCTION.PARAM` to `len:NAME`, `fixed:N`, `cstring`
+    or `single`, overriding the inferred length of a pointer parameter."""
     src = Path(path).resolve()
     data = src.read_bytes()
     root = dump_ast(src, include_dirs, defines)
-    funcs = _extract(root, src, data)
-    funcs = _propagate(funcs)
-    graph = BehaviorGraph.build({f.name: f.calls for f in funcs})
-    return ScanReport(str(src), hashlib.sha256(data).hexdigest(), tuple(funcs), graph)
+    return _Scanner(root, src, data, dict(shapes or {})).run()
 
 
 def _same_file(a: str | None, b: Path) -> bool:
@@ -79,169 +137,125 @@ def _same_file(a: str | None, b: Path) -> bool:
         return False
 
 
-_TYPEDEFS: dict[str, str] = {}
-_QUAL = re.compile(r"\b(const|volatile)\b")
-
-
-def _resolve(text: str) -> str:
-    """Resolve a typedef chain (`uint32_t` -> `__uint32_t` -> `unsigned int`)."""
-    seen: set[str] = set()
-    cur = text.strip()
-    while True:
-        bare = _QUAL.sub(" ", cur).strip()
-        if bare in _TYPEDEFS and bare not in seen:
-            seen.add(bare)
-            quals = " ".join(_QUAL.findall(cur))
-            cur = f"{quals} {_TYPEDEFS[bare]}".strip()
-        else:
-            return cur
-
-
-def _types(node: dict[str, Any]) -> CType:
-    t = node.get("type", {})
-    return parse_ctype(_resolve(t.get("desugaredQualType") or t.get("qualType", "")))
-
-
-def _extract(root: dict[str, Any], src: Path, data: bytes) -> list[CFunction]:
-    top = root.get("inner", [])
-    _TYPEDEFS.clear()
-    for n in top:
-        if n.get("kind") == "TypedefDecl":
-            _TYPEDEFS[n["name"]] = n.get("type", {}).get("qualType", "")
-    defined = {
-        n["name"]
-        for n in top
-        if n.get("kind") == "FunctionDecl" and _same_file(n.get("_file"), src) and _has_body(n)
-    }
-    consts = _global_const_scalars(top)
-    out: list[CFunction] = []
-    seen: set[str] = set()
-    for n in top:
-        if n.get("kind") != "FunctionDecl" or not _same_file(n.get("_file"), src):
-            continue
-        if n.get("isImplicit") or not _has_body(n) or n["name"] in seen:
-            continue
-        seen.add(n["name"])
-        out.append(_function(n, data, defined, consts))
-    return out
-
-
-def _has_body(fn: dict[str, Any]) -> bool:
-    return any(c.get("kind") == "CompoundStmt" for c in fn.get("inner", []))
+def _strip(n: dict[str, Any]) -> dict[str, Any]:
+    while n.get("kind") in ("ImplicitCastExpr", "ParenExpr", "ConstantExpr") and n.get("inner"):
+        n = n["inner"][0]
+    return n
 
 
 def _int_value(n: dict[str, Any]) -> int | None:
-    """The value of an integer constant initializer, or None if it is not a plain literal."""
+    """The value of an integer constant expression made of literals and unary signs."""
+    n = _strip(n)
     kind = n.get("kind")
-    if kind in ("ImplicitCastExpr", "ParenExpr", "ConstantExpr") and n.get("inner"):
-        return _int_value(n["inner"][0])
-    if kind == "IntegerLiteral":
+    if kind in ("IntegerLiteral", "CharacterLiteral"):
         return int(n["value"])
-    if kind == "UnaryOperator" and n.get("opcode") in ("-", "+") and n.get("inner"):
+    if kind == "UnaryOperator" and n.get("opcode") in ("-", "+", "~") and n.get("inner"):
         v = _int_value(n["inner"][0])
-        return None if v is None else (-v if n["opcode"] == "-" else v)
+        if v is None:
+            return None
+        return -v if n["opcode"] == "-" else (~v if n["opcode"] == "~" else v)
     return None
 
 
-def _global_const_scalars(top: list[dict[str, Any]]) -> dict[str, tuple[CType, int]]:
-    """`const` integer globals with literal initializers: name -> (type, value).
+def _float_value(n: dict[str, Any]) -> float | None:
+    n = _strip(n)
+    if n.get("kind") == "FloatingLiteral":
+        return float(n["value"])
+    if n.get("kind") == "UnaryOperator" and n.get("opcode") == "-" and n.get("inner"):
+        v = _float_value(n["inner"][0])
+        return None if v is None else -v
+    iv = _int_value(n)
+    return None if iv is None else float(iv)
 
-    Only these can be inlined into a port. Any other global, const or not, is state.
-    """
-    out: dict[str, tuple[CType, int]] = {}
-    for n in top:
-        if n.get("kind") != "VarDecl":
+
+_ESC = {"n": 10, "t": 9, "r": 13, "0": 0, "\\": 92, '"': 34, "'": 39, "a": 7, "b": 8,
+        "f": 12, "v": 11}
+
+
+def c_string_bytes(literal: str) -> bytes:
+    """Bytes of a C string literal as clang prints it (with quotes and C escapes)."""
+    body = literal[1:-1] if literal.startswith('"') else literal
+    out = bytearray()
+    i = 0
+    while i < len(body):
+        c = body[i]
+        if c != "\\":
+            out += c.encode("utf-8")
+            i += 1
             continue
-        t = _types(n)
-        qual = n.get("type", {}).get("qualType", "")
-        if not qual.startswith("const ") or t.kind != "int" or not n.get("inner"):
-            continue
-        value = _int_value(n["inner"][0])
-        if value is not None:
-            out[n["name"]] = (t, value)
-    return out
+        nxt = body[i + 1]
+        if nxt == "x":
+            j = i + 2
+            while j < len(body) and body[j] in "0123456789abcdefABCDEF":
+                j += 1
+            out.append(int(body[i + 2:j], 16) & 0xFF)
+            i = j
+        elif nxt in "01234567":
+            j = i + 1
+            while j < len(body) and j < i + 4 and body[j] in "01234567":
+                j += 1
+            out.append(int(body[i + 1:j], 8) & 0xFF)
+            i = j
+        else:
+            out.append(_ESC.get(nxt, ord(nxt)))
+            i += 2
+    return bytes(out)
 
 
-def node_ctype(node: dict[str, Any]) -> CType:
-    """The C type of any AST node that has one (expressions, declarations)."""
-    return _types(node)
+def _init_value(vt: VT, n: dict[str, Any] | None) -> Any:
+    """Evaluate a constant initializer into the Python value form; None if not constant."""
+    if n is None:
+        return _zero(vt)
+    n = _strip(n)
+    if isinstance(vt, CType):
+        if vt.kind == "float":
+            return _float_value(n)
+        v = _int_value(n)
+        return None if v is None else (bool(v) if vt.kind == "bool" else v)
+    if isinstance(vt, ArrayT) and n.get("kind") == "StringLiteral":
+        raw = c_string_bytes(n["value"]) + b"\0"
+        vals = [b if b < 128 or not (isinstance(vt.elem, CType) and vt.elem.signed) else b - 256
+                for b in raw[: vt.n]]
+        return vals + [0] * (vt.n - len(vals))
+    if n.get("kind") != "InitListExpr":
+        return None
+    items = n.get("inner", [])
+    if isinstance(vt, ArrayT):
+        vals = []
+        for i in range(vt.n):
+            v = _init_value(vt.elem, items[i]) if i < len(items) else _zero(vt.elem)
+            if v is None:
+                return None
+            vals.append(v)
+        return vals
+    d = {}
+    for i, f in enumerate(vt.fields):
+        v = _init_value(f.type, items[i]) if i < len(items) else _zero(f.type)
+        if v is None:
+            return None
+        d[f.name] = v
+    return d
 
 
-def _return_type(fn: dict[str, Any]) -> CType:
-    t = fn.get("type", {})
-    text = t.get("desugaredQualType") or t.get("qualType", "")
-    ret = text.split("(")[0].strip()
-    return parse_ctype(_resolve(ret))
+def _zero(vt: VT) -> Any:
+    if isinstance(vt, CType):
+        return False if vt.kind == "bool" else (0.0 if vt.kind == "float" else 0)
+    if isinstance(vt, ArrayT):
+        return [_zero(vt.elem) for _ in range(vt.n)]
+    return {f.name: _zero(f.type) for f in vt.fields}
 
 
-def _function(
-    fn: dict[str, Any], data: bytes, defined: set[str], consts: dict[str, tuple[CType, int]]
-) -> CFunction:
-    params = tuple(
-        Param(p["name"], _types(p)) for p in fn["inner"] if p.get("kind") == "ParmVarDecl"
-    )
-    ret = _return_type(fn)
-    body = next(c for c in fn["inner"] if c.get("kind") == "CompoundStmt")
-    begin = fn.get("_begin")
-    end = body.get("_end")
-    text = data[begin:end].decode("utf-8", "replace") if begin is not None and end else ""
-    qual = fn.get("type", {}).get("qualType", "")
+@dc.dataclass
+class _Use:
+    """How a pointer parameter is used in the body."""
 
-    blockers: list[Blocker] = []
-    for p in params:
-        blockers += _type_blockers(p.ctype, f"param `{p.name}`", "param")
-    blockers += _type_blockers(ret, "return type", "return")
-    if ret.kind == "void":
-        blockers.append(Blocker("void-return", "no observable result to compare"))
-    if "..." in qual:
-        blockers.append(Blocker("variadic", "variadic functions are not supported"))
-
-    info = _analyze_body(body, {p["id"] for p in fn["inner"] if p.get("kind") == "ParmVarDecl"},
-                         defined, consts)
-    blockers += info.blockers
-    return CFunction(
-        name=fn["name"],
-        ret=ret,
-        params=params,
-        file=fn.get("_file") or "",
-        line=fn.get("_line", 0),
-        internal=fn.get("storageClass") == "static",
-        source=text,
-        calls=tuple(dict.fromkeys(info.calls)),
-        blockers=tuple(_dedupe(blockers)),
-        features=tuple(sorted(info.features)),
-        complexity=info.complexity,
-        unsigned_arith=info.unsigned_arith,
-        constants=tuple(
-            (name, consts[name][0].blood or "", consts[name][1])
-            for name in dict.fromkeys(info.constants)
-        ),
-        ast=body,
-    )
-
-
-def _type_blockers(t: CType, where: str, role: str) -> list[Blocker]:
-    out: list[Blocker] = []
-    if t.kind == "pointer":
-        out.append(Blocker(f"pointer-{role}", f"{where}: `{t.text}`"))
-    elif t.kind == "record":
-        out.append(Blocker(f"struct-{role}", f"{where}: `{t.text}`"))
-    elif t.kind == "other":
-        out.append(Blocker("unsupported-type", f"{where}: `{t.text}`"))
-    if t.volatile:
-        out.append(Blocker("volatile", where))
-    if t.plain_char:
-        out.append(
-            Blocker("plain-char", f"{where}: `char` signedness is platform-defined; use int8_t")
-        )
-    return out
-
-
-def _dedupe(blockers: list[Blocker]) -> list[Blocker]:
-    seen: dict[tuple[str, str], Blocker] = {}
-    for b in blockers:
-        seen.setdefault((b.code, b.detail), b)
-    return list(seen.values())
+    deref: bool = False  # *p, p->f
+    literal_indices: set[int] = dc.field(default_factory=set)
+    dynamic_index: bool = False
+    arithmetic: bool = False
+    null_check: bool = False
+    passed: bool = False
+    written: bool = False
 
 
 @dc.dataclass
@@ -252,98 +266,479 @@ class _BodyInfo:
     complexity: int = 1
     unsigned_arith: bool = False
     constants: list[str] = dc.field(default_factory=list)
+    tables: list[str] = dc.field(default_factory=list)
+    globals_used: list[str] = dc.field(default_factory=list)
+    io_calls: list[str] = dc.field(default_factory=list)
+    reads_stdin: bool = False
+    uses: dict[str, _Use] = dc.field(default_factory=dict)
+    assigned_params: set[str] = dc.field(default_factory=set)
 
 
-def _analyze_body(
-    body: dict[str, Any], param_ids: set[str], defined: set[str],
-    consts: dict[str, tuple[CType, int]],
-) -> _BodyInfo:
-    info = _BodyInfo()
-    local_ids: set[str] = set(param_ids)
+class _Scanner:
+    def __init__(self, root: dict[str, Any], src: Path, data: bytes, shapes: dict[str, str]):
+        self.top = root.get("inner", [])
+        self.src = src
+        self.data = data
+        self.shapes = shapes
+        self.env = TypeEnv(self.top)
+        self.defined = {
+            n["name"] for n in self.top
+            if n.get("kind") == "FunctionDecl" and _same_file(n.get("_file"), src)
+            and _has_body(n)
+        }
+        self.consts: dict[str, tuple[CType, int]] = {}
+        self.tables: dict[str, tuple[ArrayT, list[Any]]] = {}
+        self.globals: dict[str, GlobalVar] = {}
+        self.global_blockers: dict[str, Blocker] = {}
+        self._collect_globals()
 
-    def walk(n: dict[str, Any]) -> None:
-        kind = n.get("kind", "")
-        if kind == "VarDecl":
-            local_ids.add(n["id"])
-            if n.get("storageClass") == "static":
-                info.blockers.append(
-                    Blocker("static-local", f"`static {n.get('name')}` keeps state")
-                )
-            if "volatile" in n.get("type", {}).get("qualType", ""):
-                info.blockers.append(Blocker("volatile", f"local `{n.get('name')}`"))
-        elif kind == "DeclRefExpr":
-            ref = n.get("referencedDecl", {})
-            if ref.get("kind") == "VarDecl" and ref.get("id") not in local_ids:
-                name = ref.get("name", "?")
-                if name in consts:
-                    info.constants.append(name)
+    # -- globals --------------------------------------------------------------------------
+    def _collect_globals(self) -> None:
+        for n in self.top:
+            if n.get("kind") != "VarDecl" or not n.get("name"):
+                continue
+            name = n["name"]
+            if name in _STREAMS:
+                continue
+            qual = n.get("type", {}).get("qualType", "")
+            const = qual.strip().startswith("const ")
+            init = n["inner"][0] if n.get("inner") else None
+            try:
+                vt = self.env.resolve(qual)
+            except Unresolved as exc:
+                self.global_blockers[name] = Blocker("global-state", f"`{name}`: {exc.detail}")
+                continue
+            if isinstance(vt, PointerT):
+                self.global_blockers[name] = Blocker(
+                    "global-state", f"`{name}` is a pointer; pointer globals have no shape")
+                continue
+            if n.get("storageClass") == "extern" and init is None and not _same_file(
+                    n.get("_file"), self.src):
+                self.global_blockers[name] = Blocker(
+                    "global-state", f"`{name}` is defined in another file")
+                continue
+            value = _init_value(vt, init)
+            if value is None:
+                if const:
+                    self.global_blockers[name] = Blocker(
+                        "global-state", f"const `{name}` has an initializer Crossmatch cannot "
+                                        "evaluate")
+                    continue
+                value = _zero(vt)
+            if const and isinstance(vt, CType) and vt.kind == "int" and isinstance(value, int):
+                self.consts[name] = (vt, value)
+                continue
+            if const and isinstance(vt, ArrayT) and isinstance(vt.elem, CType) and value:
+                self.tables[name] = (vt, value)
+                continue
+            self.globals[name] = GlobalVar(name, vt, const, value,
+                                           n.get("storageClass") == "static")
+
+    # -- main -----------------------------------------------------------------------------
+    def run(self) -> ScanReport:
+        funcs: list[CFunction] = []
+        seen: set[str] = set()
+        for n in self.top:
+            if n.get("kind") != "FunctionDecl" or not _same_file(n.get("_file"), self.src):
+                continue
+            if n.get("isImplicit") or not _has_body(n) or n["name"] in seen:
+                continue
+            seen.add(n["name"])
+            funcs.append(self._function(n))
+        funcs = self._propagate(funcs)
+        used = [g for g in self.globals.values()
+                if any(g.name in f.globals_used for f in funcs if f.portable)]
+        globals_t = None
+        if used:
+            globals_t = StructT("Globals", "struct crossmatch_globals",
+                                tuple(Field(g.name, g.vt) for g in used))
+            funcs = [dc.replace(f, globals_t=globals_t) if f.needs_globals else f for f in funcs]
+        graph = BehaviorGraph.build({f.name: f.calls for f in funcs})
+        return ScanReport(
+            str(self.src), hashlib.sha256(self.data).hexdigest(), tuple(funcs), graph,
+            structs=tuple(self.env.structs()), globals_t=globals_t, globals=tuple(used),
+            tables=self.tables, char_signed=self.env.char_signed,
+        )
+
+    def _function(self, fn: dict[str, Any]) -> CFunction:
+        parm_nodes = [p for p in fn["inner"] if p.get("kind") == "ParmVarDecl"]
+        body = next(c for c in fn["inner"] if c.get("kind") == "CompoundStmt")
+        begin, end = fn.get("_begin"), body.get("_end")
+        text = self.data[begin:end].decode("utf-8", "replace") if begin is not None and end else ""
+        qual = fn.get("type", {}).get("qualType", "")
+        ret_text = (fn.get("type", {}).get("desugaredQualType") or qual).split("(")[0].strip()
+        blockers: list[Blocker] = []
+        if "..." in qual:
+            blockers.append(Blocker("variadic", "variadic functions are not supported"))
+
+        info = self._analyze_body(body, {p["id"]: p["name"] for p in parm_nodes})
+
+        # return type
+        ret_c = parse_ctype(ret_text)
+        ret_vt: Any = None
+        if ret_c.kind != "void":
+            try:
+                rv = self.env.resolve(ret_text)
+            except Unresolved as exc:
+                blockers.append(Blocker(exc.code, f"return type: {exc.detail}"))
+                rv = None
+            if isinstance(rv, PointerT):
+                blockers.append(Blocker("pointer-return", f"returns `{ret_text}`"))
+                rv = None
+            ret_vt = rv
+            if isinstance(rv, CType):
+                ret_c = rv
+        # parameters
+        params: list[Param] = []
+        length_params: set[str] = set()
+        for p in parm_nodes:
+            shape, why = self._shape(fn["name"], p, parm_nodes, info)
+            raw = p.get("type", {}).get("qualType", "")
+            ctype = self.env.scalar(raw) if shape is None or shape.kind == "scalar" else (
+                parse_ctype(raw))
+            if shape is None:
+                blockers.append(why or Blocker("unsupported-type", f"param `{p['name']}`"))
+            elif shape.kind == "buffer" and shape.length:
+                length_params.add(shape.length)
+            params.append(Param(p["name"], ctype, shape))
+
+        blockers += info.blockers
+        for gname in info.globals_used:
+            if gname in self.global_blockers:
+                blockers.append(self.global_blockers[gname])
+        has_effect = (any(p.shape is not None and p.shape.mutable for p in params)
+                      or info.globals_used or info.io_calls or info.calls)
+        if ret_c.kind == "void" and not has_effect:
+            blockers.append(Blocker("void-return", "returns nothing and changes nothing visible"))
+        features = set(info.features)
+        for name, use in info.uses.items():
+            if use.null_check:
+                features.add("null-check")
+            if use.arithmetic:
+                features.add("pointer-arith")
+        return CFunction(
+            name=fn["name"], ret=ret_c, params=tuple(params), file=fn.get("_file") or "",
+            line=fn.get("_line", 0), internal=fn.get("storageClass") == "static", source=text,
+            calls=tuple(dict.fromkeys(info.calls)), blockers=tuple(_dedupe(blockers)),
+            features=tuple(sorted(features)), complexity=info.complexity,
+            unsigned_arith=info.unsigned_arith,
+            constants=tuple((n, self.consts[n][0].blood or "", self.consts[n][1])
+                            for n in dict.fromkeys(info.constants)),
+            ret_vt=ret_vt,
+            globals_used=tuple(dict.fromkeys(g for g in info.globals_used if g in self.globals)),
+            tables=tuple(dict.fromkeys(info.tables)),
+            needs_io=bool(info.io_calls), reads_stdin=info.reads_stdin,
+            io_calls=tuple(dict.fromkeys(info.io_calls)), ast=body,
+        )
+
+    # -- shapes ---------------------------------------------------------------------------
+    def _shape(self, fname: str, p: dict[str, Any], all_params: list[dict[str, Any]],
+               info: _BodyInfo) -> tuple[Shape | None, Blocker | None]:
+        name = p["name"]
+        raw = p.get("type", {}).get("qualType", "")
+        try:
+            t = self.env.resolve(raw)
+        except Unresolved as exc:
+            return None, Blocker(exc.code, f"param `{name}`: {exc.detail}")
+        if isinstance(t, CType):
+            return Shape("scalar", t), None
+        if isinstance(t, StructT):
+            return Shape("struct", t, "value"), None
+        if isinstance(t, ArrayT):  # pragma: no cover - array params decay to pointers
+            return None, Blocker("unsupported-type", f"param `{name}`")
+        if t.pointee is None:
+            code = "file-io" if "FILE" in t.text else "pointer-param"
+            return None, Blocker(code, f"param `{name}`: `{t.text}` has no Blood shape")
+        use = info.uses.get(name, _Use())
+        mode = "in" if t.const else "inout"
+        override = self.shapes.get(f"{fname}.{name}")
+        if isinstance(t.pointee, StructT) and not override:
+            if use.dynamic_index or use.arithmetic or use.literal_indices - {0}:
+                length = self._length_param(name, p, all_params)
+                if length is None:
+                    return None, Blocker("pointer-length-unknown",
+                                         f"param `{name}` indexes structs with no length; "
+                                         f"pass --shape {fname}.{name}=len:PARAM")
+                return Shape("buffer", t.pointee, mode, length=length), None
+            return Shape("struct", t.pointee, mode), None
+        if isinstance(t.pointee, ArrayT):
+            return None, Blocker("pointer-param", f"param `{name}`: pointer to array")
+        elem: VT = t.pointee
+        if override:
+            return self._override(fname, name, override, elem, mode, all_params, t)
+        if not use.dynamic_index and not use.arithmetic and not use.passed:
+            if use.literal_indices or use.deref:
+                n = max(use.literal_indices | ({0} if use.deref else set())) + 1
+                return Shape("buffer", elem, mode, fixed=n), None
+        length = self._length_param(name, p, all_params)
+        if length is not None:
+            return Shape("buffer", elem, mode, length=length), None
+        if t.is_char and t.const:
+            return Shape("cstring", elem, "in"), None
+        return None, Blocker(
+            "pointer-length-unknown",
+            f"param `{name}`: cannot tell how many elements `{t.text}` points to; pass "
+            f"--shape {fname}.{name}=len:PARAM, fixed:N, cstring or single")
+
+    def _override(self, fname: str, name: str, spec: str, elem: VT, mode: str,
+                  all_params: list[dict[str, Any]], t: PointerT
+                  ) -> tuple[Shape | None, Blocker | None]:
+        kind, _, arg = spec.partition(":")
+        if kind == "len" and arg in {q["name"] for q in all_params}:
+            return Shape("buffer", elem, mode, length=arg), None
+        if kind == "fixed" and arg.isdigit() and int(arg) > 0:
+            return Shape("buffer", elem, mode, fixed=int(arg)), None
+        if kind == "single":
+            if isinstance(elem, StructT):
+                return Shape("struct", elem, mode), None
+            return Shape("buffer", elem, mode, fixed=1), None
+        if kind == "cstring" and t.is_char:
+            return Shape("cstring", elem, "in"), None
+        return None, Blocker("bad-shape", f"--shape {fname}.{name}={spec} does not apply")
+
+    def _length_param(self, name: str, p: dict[str, Any],
+                      all_params: list[dict[str, Any]]) -> str | None:
+        ints = []
+        for q in all_params:
+            if q is p:
+                continue
+            try:
+                qt = self.env.resolve(q.get("type", {}).get("qualType", ""))
+            except Unresolved:
+                continue
+            if isinstance(qt, CType) and qt.kind == "int":
+                ints.append(q)
+        pat = re.compile(rf"^(n_?{re.escape(name)}|{re.escape(name)}_?"
+                         r"(len|length|size|sz|count|cnt|n|max|cap))$")
+        idx = all_params.index(p)
+        ordered = sorted(ints, key=lambda q: (all_params.index(q) < idx,
+                                              abs(all_params.index(q) - idx)))
+        for q in ordered:
+            if pat.match(q["name"]):
+                return q["name"]
+        for q in ordered:
+            if _LENGTH_NAMES.match(q["name"]):
+                return q["name"]
+        return None
+
+    # -- bodies ---------------------------------------------------------------------------
+    def _analyze_body(self, body: dict[str, Any], params: dict[str, str]) -> _BodyInfo:
+        info = _BodyInfo()
+        local_ids: set[str] = set(params)
+        ok_streams: set[int] = set()
+
+        def ref_name(n: dict[str, Any]) -> tuple[str | None, str | None]:
+            n = _strip(n)
+            if n.get("kind") == "DeclRefExpr":
+                ref = n.get("referencedDecl", {})
+                return ref.get("kind"), ref.get("name")
+            return None, None
+
+        def pointer_param(n: dict[str, Any]) -> str | None:
+            kind, name = ref_name(n)
+            if kind == "ParmVarDecl" and name in params.values():
+                t = n.get("type", {}).get("qualType", "")
+                inner = _strip(n)
+                t = inner.get("type", {}).get("qualType", t)
+                if "*" in t:
+                    return name
+            return None
+
+        def use(name: str) -> _Use:
+            return info.uses.setdefault(name, _Use())
+
+        def walk(n: dict[str, Any], parent: dict[str, Any] | None) -> None:
+            kind = n.get("kind", "")
+            if kind == "VarDecl":
+                local_ids.add(n["id"])
+                if n.get("storageClass") == "static":
+                    info.blockers.append(Blocker(
+                        "static-local", f"`static {n.get('name')}` keeps hidden state"))
+                if "volatile" in n.get("type", {}).get("qualType", ""):
+                    info.blockers.append(Blocker("volatile", f"local `{n.get('name')}`"))
+            elif kind == "DeclRefExpr":
+                ref = n.get("referencedDecl", {})
+                if ref.get("kind") == "VarDecl" and ref.get("id") not in local_ids:
+                    gname = ref.get("name", "?")
+                    if gname in _STREAMS:
+                        if id(n) not in ok_streams:
+                            info.blockers.append(Blocker(
+                                "file-io", f"`{gname}` used outside a supported stdio call"))
+                    elif gname in self.consts:
+                        info.constants.append(gname)
+                    elif gname in self.tables:
+                        info.tables.append(gname)
+                    elif gname in self.globals or gname in self.global_blockers:
+                        info.globals_used.append(gname)
+                    else:
+                        info.blockers.append(Blocker("global-state", f"`{gname}`"))
+            elif kind == "ArraySubscriptExpr":
+                base, index = n["inner"][0], n["inner"][1]
+                pname = pointer_param(base)
+                if pname:
+                    lit = _int_value(index)
+                    if lit is not None and lit >= 0:
+                        use(pname).literal_indices.add(lit)
+                    else:
+                        use(pname).dynamic_index = True
+            elif kind == "MemberExpr" and n.get("isArrow"):
+                pname = pointer_param(n["inner"][0])
+                if pname:
+                    use(pname).deref = True
+            elif kind == "UnaryOperator":
+                op = n.get("opcode", "")
+                pname = pointer_param(n["inner"][0])
+                if pname:
+                    if op == "*":
+                        use(pname).deref = True
+                    elif op in ("++", "--"):
+                        use(pname).arithmetic = True
+                    elif op == "!":
+                        use(pname).null_check = True
+                elif op == "&":
+                    info.features.add("address-of")
+            elif kind in ("BinaryOperator", "CompoundAssignOperator"):
+                op = n.get("opcode", "")
+                lhs, rhs = n["inner"][0], n["inner"][1]
+                for side in (lhs, rhs):
+                    pname = pointer_param(side)
+                    if not pname:
+                        continue
+                    if op in ("+", "-", "+=", "-="):
+                        use(pname).arithmetic = True
+                    elif op in ("==", "!=", "<", ">", "<=", ">=", "&&", "||"):
+                        use(pname).null_check = True
+                    elif op == "=":
+                        use(pname).arithmetic = True  # aliasing: treat like arithmetic
+                if op in ("=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="):
+                    k, nm = ref_name(lhs)
+                    if k == "ParmVarDecl":
+                        info.assigned_params.add(nm or "")
+            elif kind == "CallExpr":
+                callee = _callee_name(n)
+                args = n.get("inner", [])[1:]
+                for a in args:
+                    pname = pointer_param(a)
+                    if pname:
+                        use(pname).passed = True
+                if callee is None:
+                    info.blockers.append(Blocker("indirect-call", "call through a pointer"))
+                elif callee in self.defined:
+                    info.calls.append(callee)
+                elif callee in IO_FUNCTIONS:
+                    stream_at, reads = IO_FUNCTIONS[callee]
+                    if stream_at is not None:
+                        stream = _strip(args[stream_at]) if stream_at < len(args) else {}
+                        _, sname = ref_name(stream)
+                        allowed = STDIN_NAMES if reads else STDOUT_NAMES | STDERR_NAMES
+                        if sname in allowed:
+                            ok_streams.add(id(stream))
+                        else:
+                            info.blockers.append(Blocker(
+                                "file-io", f"`{callee}` on a stream other than stdin, stdout "
+                                           "or stderr"))
+                    info.io_calls.append(callee)
+                    info.reads_stdin |= reads
                 else:
-                    info.blockers.append(Blocker("global-state", f"reads or writes `{name}`"))
-        elif kind == "CallExpr":
-            callee = _callee_name(n)
-            if callee is None:
-                info.blockers.append(Blocker("indirect-call", "call through a pointer"))
-            elif callee in defined:
-                info.calls.append(callee)
-            else:
-                info.blockers.append(Blocker("external-call", f"calls `{callee}`"))
-        elif kind in ("GotoStmt", "LabelStmt", "IndirectGotoStmt"):
-            info.blockers.append(Blocker("goto", "goto and labels have no Blood equivalent"))
-        elif kind in ("GCCAsmStmt", "MSAsmStmt", "AsmStmt"):
-            info.blockers.append(Blocker("inline-asm", "inline assembly"))
-        elif kind in ("VAArgExpr", "StmtExpr"):
-            info.blockers.append(Blocker("unsupported-construct", kind))
-        elif kind in ("BinaryOperator", "CompoundAssignOperator", "UnaryOperator"):
-            op = n.get("opcode", "")
-            t = _types(n)
-            if kind != "UnaryOperator" and op in ("&&", "||"):
+                    info.blockers.append(Blocker("external-call", f"calls `{callee}`"))
+            elif kind in ("GotoStmt", "LabelStmt", "IndirectGotoStmt"):
+                info.blockers.append(Blocker("goto", "goto and labels have no Blood equivalent"))
+            elif kind in ("GCCAsmStmt", "MSAsmStmt", "AsmStmt"):
+                info.blockers.append(Blocker("inline-asm", "inline assembly"))
+            elif kind in ("VAArgExpr", "StmtExpr"):
+                info.blockers.append(Blocker("unsupported-construct", kind))
+            if kind in ("BinaryOperator", "CompoundAssignOperator", "UnaryOperator"):
+                op = n.get("opcode", "")
+                t = self.env.scalar(n.get("type", {}).get("desugaredQualType")
+                                    or n.get("type", {}).get("qualType", ""))
+                if kind != "UnaryOperator" and op in ("&&", "||"):
+                    info.complexity += 1
+                if t.kind == "int" and not t.signed and op in _UNSIGNED_ARITH_OPS:
+                    info.unsigned_arith = True
+                if op in ("++", "--"):
+                    info.features.add("mutation")
+            if kind in _BRANCH_KINDS:
                 info.complexity += 1
-            if t.kind == "int" and not t.signed and (op in _UNSIGNED_ARITH_OPS or op == "-"):
-                info.unsigned_arith = True
-            if op in ("++", "--") or (kind == "UnaryOperator" and op in ("&", "*")):
-                info.features.add("mutation" if op in ("++", "--") else "pointer-op")
-        if kind in _BRANCH_KINDS:
-            info.complexity += 1
-        if kind in _FEATURE_KINDS:
-            info.features.add(_FEATURE_KINDS[kind])
-        for child in n.get("inner", []):
-            walk(child)
+            if kind in _FEATURE_KINDS:
+                info.features.add(_FEATURE_KINDS[kind])
+            for child in n.get("inner", []):
+                walk(child, n)
 
-    walk(body)
-    return info
+        walk(body, None)
+        return info
+
+    # -- propagation ----------------------------------------------------------------------
+    def _propagate(self, funcs: list[CFunction]) -> list[CFunction]:
+        """Callers inherit blockers, the need for Globals, and the need for CIo."""
+        by_name = {f.name: f for f in funcs}
+        changed = True
+        while changed:
+            changed = False
+            for name, f in list(by_name.items()):
+                extra = [Blocker("calls-blocked", f"calls `{c}`") for c in f.calls
+                         if c in by_name and not by_name[c].portable and c != name]
+                extra = [b for b in extra if b not in f.blockers]
+                callees = [by_name[c] for c in f.calls if c in by_name]
+                needs_g = bool(f.globals_used) or any(c.needs_globals for c in callees)
+                needs_io = bool(f.io_calls) or any(c.needs_io for c in callees)
+                reads = f.reads_stdin or any(c.reads_stdin for c in callees)
+                if extra or needs_g != f.needs_globals or needs_io != f.needs_io or (
+                        reads != f.reads_stdin):
+                    by_name[name] = dc.replace(f, blockers=f.blockers + tuple(extra),
+                                               needs_globals=needs_g, needs_io=needs_io,
+                                               reads_stdin=reads)
+                    changed = True
+        return [by_name[f.name] for f in funcs]
+
+
+def node_ctype(node: dict[str, Any]) -> CType:
+    """The scalar C type of an AST node (expressions, declarations)."""
+    t = node.get("type", {})
+    text = t.get("desugaredQualType") or t.get("qualType", "")
+    ct = parse_ctype(_resolve_builtin(text))
+    if ct.plain_char:
+        from .types import char_is_signed
+
+        ct = dc.replace(ct, signed=char_is_signed())
+    return ct
+
+
+_BUILTIN_TYPEDEFS = {
+    "size_t": "unsigned long", "ssize_t": "long", "ptrdiff_t": "long", "intptr_t": "long",
+    "uintptr_t": "unsigned long",
+    **{f"int{b}_t": t for b, t in ((8, "signed char"), (16, "short"), (32, "int"),
+                                    (64, "long long"))},
+    **{f"uint{b}_t": t for b, t in ((8, "unsigned char"), (16, "unsigned short"),
+                                     (32, "unsigned int"), (64, "unsigned long long"))},
+}
+
+
+def _resolve_builtin(text: str) -> str:
+    bare = re.sub(r"\b(const|volatile)\b", " ", text).strip()
+    return _BUILTIN_TYPEDEFS.get(bare, text)
+
+
+def _has_body(fn: dict[str, Any]) -> bool:
+    return any(c.get("kind") == "CompoundStmt" for c in fn.get("inner", []))
+
+
+def _dedupe(blockers: list[Blocker]) -> list[Blocker]:
+    seen: dict[tuple[str, str], Blocker] = {}
+    for b in blockers:
+        seen.setdefault((b.code, b.detail), b)
+    return list(seen.values())
 
 
 def _callee_name(call: dict[str, Any]) -> str | None:
     kids = call.get("inner", [])
     if not kids:
         return None
-    node = kids[0]
-    while node.get("kind") in ("ImplicitCastExpr", "ParenExpr"):
-        node = node["inner"][0]
+    node = _strip(kids[0])
     if node.get("kind") == "DeclRefExpr":
         ref = node.get("referencedDecl", {})
         if ref.get("kind") == "FunctionDecl":
             return ref.get("name")
     return None
-
-
-def _propagate(funcs: list[CFunction]) -> list[CFunction]:
-    """A function that calls a blocked function in the same unit is blocked too."""
-    by_name = {f.name: f for f in funcs}
-    changed = True
-    while changed:
-        changed = False
-        for name, f in list(by_name.items()):
-            extra = [
-                Blocker("calls-blocked", f"calls `{c}`")
-                for c in f.calls
-                if c in by_name and not by_name[c].portable and c != name
-            ]
-            extra = [b for b in extra if b not in f.blockers]
-            if extra:
-                by_name[name] = dc.replace(f, blockers=f.blockers + tuple(extra))
-                changed = True
-    return [by_name[f.name] for f in funcs]
 
 
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
