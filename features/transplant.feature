@@ -51,6 +51,18 @@ Feature: BloodTransplant proves a port against a sanitized C oracle
     Then the verdict is "differs"
     And the reason mentions "trap"
 
+  Scenario: A port that crashes or hangs is a difference, and the checker survives
+    Given the port library "crash.c"
+    When I check "max32" with a case timeout of 1 second
+    Then the verdict is "differs"
+    And the reason mentions "failed"
+
+  Scenario: Parameter domains restrict the generated inputs
+    Given the port library "good.c"
+    When I check "gcd" restricted to "a" in 1 to 50
+    Then the verdict is "matched"
+    And every generated input has "a" between 1 and 50
+
   Scenario: A library that does not export the function is an error, not a pass
     Given the port library "good.c"
     When I check "fib"

@@ -55,9 +55,32 @@ def edge_values(t: CType) -> list[Any]:
     raise TypeError(f"no generator for {t.text!r}")
 
 
-def _random_value(t: CType, rng: random.Random) -> Any:
+Range = tuple[float, float] | None
+
+
+def _edges_in(t: CType, r: Range) -> list[Any]:
+    vals = edge_values(t)
+    if r is None or t.kind == "bool":
+        return vals
+    lo, hi = r
+    if t.kind == "int":
+        lo, hi = int(lo), int(hi)
+    keep = [v for v in vals if not (isinstance(v, float) and math.isnan(v)) and lo <= v <= hi]
+    for v in (lo, hi):
+        if v not in keep:
+            keep.append(v)
+    return keep
+
+
+def _random_value(t: CType, rng: random.Random, r: Range = None) -> Any:
     if t.kind == "bool":
         return rng.random() < 0.5
+    if r is not None:
+        lo, hi = r
+        if t.kind == "int":
+            return rng.randint(int(lo), int(hi))
+        x = rng.uniform(lo, hi)
+        return _f32(x) if t.bits == 32 else x
     if t.kind == "int":
         lo, hi = _int_range(t)
         roll = rng.random()
@@ -77,15 +100,17 @@ def _random_value(t: CType, rng: random.Random) -> Any:
     return _f32(x) if t.bits == 32 and abs(x) < 3.4e38 else x
 
 
-def _tie(t: CType, prev: Any, rng: random.Random) -> Any:
+def _tie(t: CType, prev: Any, rng: random.Random, r: Range = None) -> Any:
     if t.kind == "bool":
         return prev if isinstance(prev, bool) else bool(prev)
     if t.kind == "int":
         lo, hi = _int_range(t)
+        if r is not None:
+            lo, hi = max(lo, int(r[0])), min(hi, int(r[1]))
         return max(lo, min(hi, int(prev) + rng.choice((0, 0, 1, -1, 2))))
-    if isinstance(prev, float) and math.isfinite(prev):
+    if isinstance(prev, float) and math.isfinite(prev) and (r is None or r[0] <= prev <= r[1]):
         return prev
-    return _random_value(t, rng)
+    return _random_value(t, rng, r)
 
 
 def _key(types: Sequence[CType], case: tuple[Any, ...]) -> tuple[str, ...]:
@@ -97,12 +122,18 @@ def generate_inputs(
     seed: int = 0,
     n_random: int = 200,
     max_edge_combos: int = 300,
+    ranges: Sequence[Range] | None = None,
 ) -> list[tuple[Any, ...]]:
-    """Edge combinations first, then seeded random cases (a third of them tied)."""
+    """Edge combinations first, then seeded random cases (a third of them tied).
+
+    `ranges` restricts a parameter to an inclusive (low, high) domain, for functions whose
+    cost explodes (naive `fib`) or whose contract is narrower than their type.
+    """
     if not types:
         return [()]
     rng = random.Random(seed)
-    edges = [edge_values(t) for t in types]
+    rs: list[Range] = list(ranges) if ranges else [None] * len(types)
+    edges = [_edges_in(t, r) for t, r in zip(types, rs, strict=True)]
     combos = list(itertools.product(*edges))
     if len(combos) > max_edge_combos:
         head, rest = combos[:24], combos[24:]
@@ -112,9 +143,9 @@ def generate_inputs(
         row: list[Any] = []
         for i, t in enumerate(types):
             if i > 0 and rng.random() < 0.34:
-                row.append(_tie(t, row[rng.randrange(i)], rng))
+                row.append(_tie(t, row[rng.randrange(i)], rng, rs[i]))
             else:
-                row.append(_random_value(t, rng))
+                row.append(_random_value(t, rng, rs[i]))
         cases.append(tuple(row))
     seen: set[tuple[str, ...]] = set()
     out = []

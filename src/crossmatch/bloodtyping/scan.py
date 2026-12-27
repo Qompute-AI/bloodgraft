@@ -140,6 +140,11 @@ def _global_const_scalars(top: list[dict[str, Any]]) -> set[str]:
     return names
 
 
+def node_ctype(node: dict[str, Any]) -> CType:
+    """The C type of any AST node that has one (expressions, declarations)."""
+    return _types(node)
+
+
 def _return_type(fn: dict[str, Any]) -> CType:
     t = fn.get("type", {})
     text = t.get("desugaredQualType") or t.get("qualType", "")

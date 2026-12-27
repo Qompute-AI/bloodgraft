@@ -15,10 +15,13 @@ from typing import Any
 _LONG_BITS = ctypes.sizeof(ctypes.c_long) * 8
 
 BLOOD_KEYWORDS = frozenset(
-    "fn let if else match for while loop return type struct enum test pub priv move mut is in "
-    "break continue fail needs fails from where requires ensures namespace linear true false "
-    "self region recur trait impl layer service provide defer errdefer try catch assert".split()
+    ["fn", "let", "if", "else", "match", "for", "while", "loop", "return", "type", "struct", "enum", "test", "pub", "priv", "move", "mut", "is", "in", "break", "continue", "fail", "needs", "fails", "from", "where", "requires", "ensures", "namespace", "linear", "true", "false", "self", "region", "recur", "trait", "impl", "layer", "service", "provide", "defer", "errdefer", "try", "catch", "assert"]
 )
+
+
+def blood_ident(name: str) -> str:
+    """A C identifier as a Blood identifier (reserved words get a trailing underscore)."""
+    return name + "_" if name in BLOOD_KEYWORDS else name
 
 
 @dc.dataclass(frozen=True)
@@ -156,7 +159,7 @@ class CFunction:
 
     @property
     def blood_name(self) -> str:
-        return self.name + "_" if self.name in BLOOD_KEYWORDS else self.name
+        return blood_ident(self.name)
 
     @property
     def export_symbol(self) -> str:

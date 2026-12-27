@@ -121,7 +121,8 @@ int main(void) {{
   fclose(stdin);
   size_t idx = 0;
   const char *t = getenv("CM_CASE_TIMEOUT_MS");
-  int timeout_ms = t ? atoi(t) : 5000;
+  int timeout_ms = t ? atoi(t) : 2000;
+  int hangs = 0;
   for (size_t li = 0; li < n_lines; li++) {{
     char *line = lines[li];
     char *save = NULL; char *tok = NULL; (void)tok; (void)save;
@@ -157,6 +158,7 @@ int main(void) {{
     if (hung) kill(pid, SIGKILL);
     int st = 0;
     waitpid(pid, &st, 0);
+    if (hung) {{ hangs++; if (hangs >= 3 && timeout_ms > 250) timeout_ms = 250; }}
     if (hung) printf("%zu hang\\n", idx);
     else if (WIFEXITED(st) && WEXITSTATUS(st) == 0 && have > 0) printf("%zu ok %s\\n", idx, got);
     else printf("%zu fail\\n", idx);
@@ -179,7 +181,7 @@ class Oracle:
         source: Path,
         include_dirs: Sequence[Path] = (),
         defines: Sequence[str] = (),
-        timeout: float = 5.0,
+        timeout: float = 2.0,
         sandbox: bool | None = None,
     ) -> None:
         self.fn = fn

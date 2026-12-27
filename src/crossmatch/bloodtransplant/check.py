@@ -25,11 +25,13 @@ class CheckConfig:
     seed: int = 0
     n_random: int = 200
     min_usable: int = 16
-    timeout: float = 5.0
+    timeout: float = 2.0
     include_dirs: tuple[Path, ...] = ()
     defines: tuple[str, ...] = ()
     sandbox: bool | None = None
     float_ulps: int = 0  # 0 = bit-exact; N allows N units in the last place
+    # function -> parameter -> inclusive (low, high); see `generate_inputs(ranges=...)`
+    domains: dict[str, dict[str, tuple[float, float]]] = dc.field(default_factory=dict)
 
 
 @dc.dataclass(frozen=True)
@@ -95,7 +97,11 @@ def check_function(
         return Verdict(fn.name, ERROR, reason="function is blocked: "
                        + ", ".join(b.code for b in fn.blockers), seed=cfg.seed)
 
-    cases = generate_inputs([p.ctype for p in fn.params], seed=cfg.seed, n_random=cfg.n_random)
+    dom = cfg.domains.get(fn.name, {})
+    cases = generate_inputs(
+        [p.ctype for p in fn.params], seed=cfg.seed, n_random=cfg.n_random,
+        ranges=[dom.get(p.name) for p in fn.params],
+    )
     try:
         oracle = Oracle(fn, Path(source), cfg.include_dirs, cfg.defines, cfg.timeout, cfg.sandbox)
         results = oracle.run(cases)
@@ -121,14 +127,16 @@ def check_function(
     got = candidate.call_all([c for c, _ in usable])
     bad: list[Counterexample] = []
     for (case, expect), res in zip(usable, got, strict=True):
-        if res.status == "trap":
-            bad.append(Counterexample(fn, case, expect.value, trap=res.detail))
+        if res.status == "skipped":
+            continue
+        if res.status in ("trap", "crash", "hang"):
+            bad.append(Counterexample(fn, case, expect.value, trap=res.detail or res.status))
         elif not same(fn.ret, expect.value, res.value, cfg.float_ulps):
             bad.append(Counterexample(fn, case, expect.value, res.value))
     if bad:
         best = min(bad, key=lambda b: sum(
             magnitude(p.ctype, v) for p, v in zip(fn.params, b.args, strict=True)))
-        kind = "trapped" if best.trap else "returned a different value"
+        kind = "failed (" + best.trap + ")" if best.trap else "returned a different value"
         return Verdict(fn.name, DIFFERS, f"{len(bad)} of {len(usable)} usable inputs differ; "
                        f"port {kind} on {best.render()}", mismatches=len(bad),
                        counterexample=best, **base)
