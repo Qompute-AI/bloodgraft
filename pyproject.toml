@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crossmatch"
+version = "0.1.0"
+description = "Verified C-to-Blood porting: scan, graft, and transplant one function at a time, judged by a sanitized C oracle."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Qompute AI" }]
+keywords = ["blood", "c", "porting", "differential-testing", "slm", "corpus"]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-bdd>=8", "hypothesis>=6", "ruff>=0.6"]
+
+[project.scripts]
+crossmatch = "crossmatch.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["blood: needs the Blood toolchain (skipped when it is absent)"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
