@@ -13,11 +13,11 @@ CM="$ROOT/.venv/bin/crossmatch"
 OUT="$ROOT/out/smoke"
 
 rm -rf "$OUT" && mkdir -p "$OUT"
-cp "$ROOT/tests/fixtures/c/arith.c" "$OUT/"
+cp "$ROOT/tests/fixtures/c/hard.c" "$OUT/"
 "$CM" doctor
-"$CM" prime "$OUT/arith.c" "$OUT/port"
-"$CM" draft "$OUT/arith.c" "$OUT/port" --domain fib.n=0:25
-"$CM" loop "$OUT/arith.c" "$OUT/port" \
+"$CM" prime "$OUT/hard.c" "$OUT/port"
+"$CM" draft "$OUT/hard.c" "$OUT/port"
+"$CM" loop "$OUT/hard.c" "$OUT/port" \
     --model-url "http://$HOST:$PORT" --model "$MODEL_NAME" --attempts "$ATTEMPTS" \
     --max-tokens "$MAX_TOKENS" --template-kwarg "reasoning_strength=$REASONING_STRENGTH" \
     --corpus "$OUT/corpus" --json > "$OUT/loop.json"
@@ -31,5 +31,5 @@ s = d["statuses"]
 print(f"verified {sum(v == 'verified' for v in s.values())} of "
       f"{sum(v != 'blocked' for v in s.values())} portable functions")
 EOF
-"$CM" corpus "$OUT/arith.c" "$OUT/port" "$OUT/corpus"
-"$CM" transplant "$OUT/arith.c" "$OUT/port" "$OUT/transplant"
+"$CM" corpus "$OUT/hard.c" "$OUT/port" "$OUT/corpus"
+"$CM" transplant "$OUT/hard.c" "$OUT/port" "$OUT/transplant"

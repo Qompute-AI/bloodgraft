@@ -13,6 +13,7 @@
   <a class="brand" href="https://github.com/Qompute-AI"><img src="qompute-ai-logo.png" alt="" width="36" height="36"><span>Qompute AI</span></a>
   <nav>
     <a href="#how">How it works</a>
+    <a href="#shapes">Shapes</a>
     <a href="#rigor">Rigor</a>
     <a href="#models">Models</a>
     <a href="#corpus">Corpus</a>
@@ -25,14 +26,16 @@
   <p class="eyebrow">Open source · MIT · early</p>
   <h1>Crossmatch</h1>
   <p class="lede">Verified C-to-Blood porting, one function at a time. A sanitized C oracle and the Blood compiler decide. Models only propose.</p>
-  <pre class="term"><code><span class="p">$</span> crossmatch scan arith.c
-<span class="ok">portable</span>  gcd         fn gcd(a: u32, b: u32) -> u32
-<span class="no">blocked </span>  bump        global-state: reads or writes `g_counter`
-17 of 22 functions can be ported.
-<span class="p">$</span> crossmatch draft arith.c port/
-16 of 17 portable functions are verified.
-<span class="p">$</span> crossmatch loop arith.c port/ --model-url http://127.0.0.1:8080
-gcd   <span class="ok">verified</span> after 1 attempt   <span class="dim"># Muse Glimmer, 467 inputs agree with C</span></code></pre>
+  <pre class="term"><code><span class="p">$</span> crossmatch scan mem.c
+<span class="ok">portable</span>  count_byte   fn count_byte(buf: [u8], len: u64, c: u8) -> u64
+<span class="ok">portable</span>  box_grow     fn box_grow(mut b: BoxT, d: i32)
+<span class="ok">portable</span>  tick         fn tick(mut g: Globals) -> i32
+<span class="ok">portable</span>  report       fn report(name: [i8], v: i32) needs { CIo }
+<span class="no">blocked </span>  identity_ptr pointer-return: returns `int *`
+<span class="p">$</span> crossmatch draft mem.c port/
+17 of 17 portable functions are verified.   <span class="dim"># by rule, judged by Blood and C</span>
+<span class="p">$</span> crossmatch loop hard.c port/ --model-url http://127.0.0.1:8080
+count_lines  <span class="ok">verified</span> after 2 attempts   <span class="dim"># Muse Glimmer, repaired from the counterexample</span></code></pre>
   <p class="cta"><a class="btn" href="https://github.com/Qompute-AI/bloodgraft">Get the code</a><a class="btn ghost" href="https://github.com/Qompute-AI/bloodgraft/blob/main/docs/design.md">Read the design</a></p>
 </section>
 
@@ -52,6 +55,20 @@ gcd   <span class="ok">verified</span> after 1 attempt   <span class="dim"># Mus
       <p>Proves the graft against the original C, then generates proxies that keep the C symbol and signature. Callers reach Blood unchanged, and one environment variable switches back to C.</p>
     </article>
   </div>
+</section>
+
+<section id="shapes">
+  <h2>Pointers, structs, globals and I/O</h2>
+  <table>
+    <tr><th>C</th><th>Blood</th></tr>
+    <tr><td><code>const T *p, size_t n</code></td><td><code>p: [T]</code>; <code>T *</code> is <code>mut p: [T]</code></td></tr>
+    <tr><td><code>const char *s</code></td><td><code>s: [i8]</code>, including its NUL</td></tr>
+    <tr><td>structs by value, <code>const S *</code>, <code>S *</code>, returned</td><td><code>@repr(C)</code> structs, layout checked after every build</td></tr>
+    <tr><td>mutable globals</td><td>fields of <code>mut g: Globals</code></td></tr>
+    <tr><td><code>static const T table[N]</code></td><td><code>const TABLE: [T; N]</code></td></tr>
+    <tr><td><code>printf</code>, <code>puts</code>, <code>putchar</code>, <code>getchar</code>, ...</td><td><code>needs { CIo }</code>, captured during checks</td></tr>
+  </table>
+  <p>The oracle compares the return value, every mutable parameter, every global, stdout and stderr, and names the first part that differs: <code>out[3]</code>, <code>g.counter</code>, <code>stdout</code>. The proxy keeps C's behavior where Blood would trap. A <code>NULL</code> pointer, a negative length or an overlapping mutable buffer calls the original C.</p>
 </section>
 
 <section id="rigor">
@@ -84,7 +101,7 @@ gcd   <span class="ok">verified</span> after 1 attempt   <span class="dim"># Mus
 
 <section class="limits">
   <h2>Honest limits</h2>
-  <p>Blood is pre-alpha (tested with 0.0.25), and so is Crossmatch. Only scalar functions are supported today. Agreement on generated inputs is strong evidence, not a proof. The oracle runs the C under test inside a sandbox, so use it on code you trust.</p>
+  <p>Blood is pre-alpha (tested with 0.0.25), and so is Crossmatch. Pointer returns, pointers inside structs, unions, <code>static</code> locals, allocation and file I/O are still blocked. Agreement on generated inputs is strong evidence, not a proof. The oracle runs the C under test inside a sandbox, so use it on code you trust.</p>
 </section>
 </main>
 

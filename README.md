@@ -39,35 +39,70 @@ Every verified port, and every rejected attempt paired with its exact rejection,
 written out as a language-aware corpus for small models.
 
 > **Status: early.** Blood is pre-alpha (Crossmatch is tested with Blood 0.0.25), and so is
-> Crossmatch. Agreement on generated inputs is strong evidence, not a proof. Scalar
-> functions are supported today. Pointers, structs, globals and I/O are reported as blockers.
+> Crossmatch. Agreement on generated inputs is strong evidence, not a proof.
+
+## What it ports
+
+| C | Blood |
+|---|---|
+| scalars (`int8_t` to `uint64_t`, `float`, `double`, `bool`, `char`) | `i8` to `u64`, `f32`, `f64`, `bool` |
+| `const T *p` / `T *p` with a length parameter | `p: [T]` / `mut p: [T]` |
+| `const char *s` | `s: [i8]`, including its NUL |
+| `T *q` used as one value | `mut q: [T]` of length 1 |
+| structs by value, `const S *`, `S *`, and returned | `@repr(C)` structs: `s: S`, `mut s: S`, `-> S` |
+| mutable globals | fields of `mut g: Globals` |
+| `static const T table[N]` | `const TABLE: [T; N]` |
+| `printf`, `fprintf`, `puts`, `putchar`, `getchar`, ... on stdin, stdout, stderr | `needs { CIo }` |
+
+Each shape's C ABI was checked against Blood's own `--emit-header` output, and the struct
+layouts are checked again after every build. [ADR 0005](docs/adr/0005-pointers-structs-globals-io.md)
+has the rules and what is still blocked: pointer returns, pointers inside structs, unions,
+bit-fields, `static` locals, `goto`, allocation and file I/O.
 
 ## What a run looks like
 
-On [`tests/fixtures/c/arith.c`](tests/fixtures/c/arith.c), 22 functions:
+On [`tests/fixtures/c/mem.c`](tests/fixtures/c/mem.c), 20 functions using buffers, strings,
+structs, globals, a lookup table and stdio:
 
 ```text
-$ crossmatch scan arith.c
-portable  add32                fn add32(a: i32, b: i32) -> i32
-portable  gcd                  fn gcd(a: u32, b: u32) -> u32
-blocked   bump                 fn bump() -> i32  global-state: reads or writes `g_counter`
-blocked   say                  fn say(x: i32) -> i32  external-call: calls `printf`
+$ crossmatch scan mem.c
+portable  count_byte    fn count_byte(buf: [u8], len: u64, c: u8) -> u64
+portable  box_grow      fn box_grow(mut b: BoxT, d: i32)
+portable  tick          fn tick(mut g: Globals) -> i32
+portable  report        fn report(name: [i8], v: i32) needs { CIo }
+blocked   identity_ptr  int * identity_ptr(int * p)  pointer-return: returns `int *`
 ...
-17 of 22 functions can be ported.
+17 of 20 functions can be ported.
 
-$ crossmatch prime arith.c port/                # trapping stubs, one file per function
-$ crossmatch draft arith.c port/ --domain fib.n=0:25
-16 of 17 portable functions are verified.       # by rule, each one checked against C
-$ crossmatch loop  arith.c port/ --model-url http://127.0.0.1:8080 \
-      --template-kwarg reasoning_strength=medium
-gcd                  verified after 1 attempt(s)  # written by Muse Glimmer, judged by blood + C
-$ crossmatch transplant arith.c port/ out/       # callers now reach Blood; C is one env var away
+$ crossmatch prime mem.c port/        # stubs, struct types, Globals, the I/O shim
+$ crossmatch draft mem.c port/        # 17 of 17 drafted by rule, each verified against C
+$ crossmatch transplant mem.c port/ out/
 ```
 
-That is a real run on an M4 Max. The model was Muse Glimmer 30B, Q4_K_M, served by upstream
-llama.cpp. Its `gcd` agreed with the sanitized C on all 467 generated inputs. The deliberate
-traps in the fixture behaved as intended: `shl32(1, 40)` and `div32(1, 0)` are undefined in
-C, so those inputs were skipped and counted, not compared.
+The rules drafted all 17. Each one compiled, passed the layout check, and agreed with the
+sanitized C on its return value, its mutable parameters, its globals, and its stdout and
+stderr. A test program built against the transplanted file prints the same with
+`CROSSMATCH_TRANSPLANT` on and off. The overlapping call `add_into(d, d, 3)` and a `NULL`
+buffer fall back to C in the proxy, as designed.
+
+For what the rules cannot express, a model writes the body. On
+[`tests/fixtures/c/hard.c`](tests/fixtures/c/hard.c) there is pointer arithmetic over a string,
+a `switch`, an assignment inside a loop condition reading stdin, and `buf[i++] = buf[--j]`.
+Muse Glimmer 30B (Q4_K_M, upstream llama.cpp, M4 Max) ported all four:
+
+```text
+$ crossmatch loop hard.c port/ --model-url http://127.0.0.1:8080 \
+      --template-kwarg reasoning_strength=medium --corpus corpus/
+count_lines          verified after 2 attempt(s)
+count_words          verified after 1 attempt(s)
+reverse              verified after 1 attempt(s)
+vowel_class          verified after 1 attempt(s)
+```
+
+The first `count_lines` used `let n = n + 1i32` inside the loop, which declares a new `n`
+instead of updating the old one, so the loop never ended. The worker reported the hang. The
+feedback named the smallest failing input (stdin `"0\n"`), and the second attempt assigned
+correctly. That exchange is now a record in `repairs.jsonl`, and the primer states the rule.
 
 ## Install
 
@@ -174,16 +209,18 @@ The project was built test-first. Behavior is specified in Gherkin under
 (Hypothesis).
 
 ```sh
-make test        # 141 tests; the @blood scenarios compile and run real Blood
+make test        # 190 tests; the @blood scenarios compile and run real Blood
 make test-fast   # without the Blood toolchain
 ```
 
 ## Limits
 
-* Scalar parameters and results only: integers up to 64 bits, `float`, `double`, `bool`.
+* See "What it ports" for the supported shapes. Inputs never pass `NULL`, so a C branch for
+  `NULL` is not compared; the proxy sends `NULL` calls to C.
 * The oracle runs the C code under test. Use it on code you trust. It runs under a macOS
   sandbox profile that denies the network and writes outside its work directory.
-* Plain `char` is reported, not guessed, because its signedness is platform-defined.
+* Plain `char` takes the platform's signedness (signed on Apple arm64). A port is verified for
+  the platform it was checked on.
 * Blood changes often. Ports name the toolchain they were verified with.
 
 ## License

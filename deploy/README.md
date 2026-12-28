@@ -48,6 +48,7 @@ Override the path with `MODEL_PATH=... deploy/serve.sh start`.
 | Prompt | 86 to 159 tokens/s |
 | Generation | 11 to 13 tokens/s |
 | `gcd`, reasoning `medium` | 360 tokens, 30 s, verified on the first attempt |
+| `hard.c`, reasoning `medium` | 4 of 4 verified; `count_lines` after one repair |
 | `gcd`, reasoning `high` | 858 tokens, 71 s |
 | Retries at `high` | used the full 4096-token budget reasoning without an answer |
 
