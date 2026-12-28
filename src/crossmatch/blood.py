@@ -13,9 +13,11 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 SUPPORTED_VERSION = "0.0.25"
+SHARED_SUFFIX = ".dylib" if sys.platform == "darwin" else ".so"
 _RACE = "superseded by a newer owner"
 
 
@@ -105,7 +107,7 @@ class Toolchain:
         package = Path(package).resolve()
         out_dir = Path(out_dir).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
-        lib = out_dir / f"lib{name}.dylib"
+        lib = out_dir / f"lib{name}{SHARED_SUFFIX}"
         header = out_dir / f"{name}.h"
         if lib.exists():
             lib.unlink()

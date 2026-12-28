@@ -269,7 +269,9 @@ def cmd_transplant(args: argparse.Namespace) -> int:
     rep = _scan(args)
     pkg = PortPackage.load(args.port)
     plan = plan_transplant(rep, pkg, args.out, set(args.only) if args.only else None)
-    lib = f"{pkg.root / 'build'}/lib{pkg.name}.dylib"
+    from .blood import SHARED_SUFFIX
+
+    lib = f"{pkg.root / 'build'}/lib{pkg.name}{SHARED_SUFFIX}"
     text = (f"routed to Blood: {', '.join(plan.routed) or 'nothing'}\n"
             f"wrote {plan.files['source']}\n      {plan.files['header']}\n"
             f"      {plan.files['plan']}\n\nBuild your program with "

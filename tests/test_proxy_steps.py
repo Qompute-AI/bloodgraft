@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from pytest_bdd import given, parsers, scenarios, then, when
 
-from crossmatch.blood import Toolchain
+from crossmatch.blood import SHARED_SUFFIX, Toolchain
 from crossmatch.bloodgraft import Judge, PortPackage, RuleDrafter
 from crossmatch.bloodgraft.pipeline import graft_all
 from crossmatch.bloodtransplant import CheckConfig
@@ -53,7 +53,7 @@ def _mark1(ctx, a):
 
 @given(parsers.parse('the port library "{name}" stands in for Blood'))
 def _stand_in(ctx, fixtures, name):
-    lib = ctx["tmp"] / "libstandin.dylib"
+    lib = ctx["tmp"] / f"libstandin{SHARED_SUFFIX}"
     subprocess.run(["clang", "-shared", "-fPIC", "-o", str(lib), str(fixtures / "ports" / name)],
                    check=True)
     ctx["lib"] = lib
@@ -65,7 +65,7 @@ def _graft(ctx, blood_bin):
     judge = Judge(tc, ctx["pkg"], ctx["path"],
                   CheckConfig(seed=3, timeout=2, domains={"fib": {"n": (0, 25)}}))
     graft_all(ctx["report"], ctx["pkg"], RuleDrafter(), judge, max_attempts=1)
-    ctx["lib"] = ctx["pkg"].root / "build" / f"lib{ctx['pkg'].name}.dylib"
+    ctx["lib"] = ctx["pkg"].root / "build" / f"lib{ctx['pkg'].name}{SHARED_SUFFIX}"
 
 
 @when("I plan the transplant")
