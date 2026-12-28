@@ -10,13 +10,18 @@ permissions:
 
 jobs:
   fast:
-    # The oracle needs clang sanitizers and the sandbox; Blood 0.0.25 ships for macOS 15+.
-    runs-on: macos-15
+    # Scanning, the oracle and the rules need clang with sanitizers, not Blood. Linux runs
+    # them without the macOS sandbox; macOS runs them with it.
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.11", "3.13"]
+        include:
+          - os: ubuntu-latest
+            python: "3.11"
+          - os: macos-15
+            python: "3.13"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,6 +31,8 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/pip install -q -e '.[dev]'
+      - name: clang
+        run: clang --version
       - name: Lint
         run: .venv/bin/ruff check src tests examples deploy
       - name: Tests that do not need Blood
