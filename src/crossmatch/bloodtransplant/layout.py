@@ -8,6 +8,7 @@ each struct, and for the C mirror of `Globals` that the transplant proxy uses.
 
 from __future__ import annotations
 
+import re
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
@@ -33,8 +34,12 @@ def layout_check_source(report: ScanReport, header: Path) -> str:
         "#include <stddef.h>",
         f'#include "{header}"',
     ]
-    pairs: list[tuple[str, StructT]] = [(st.c_spelling, st) for st in report.structs]
-    if report.globals_t is not None:
+    # Blood's header only defines the structs that some export reaches, so only those can
+    # cross the ABI, and only those are checked.
+    emitted = set(re.findall(rf"typedef struct {NAMESPACE}_(\w+)", header.read_text()))
+    pairs: list[tuple[str, StructT]] = [(st.c_spelling, st) for st in report.structs
+                                        if st.name in emitted]
+    if report.globals_t is not None and report.globals_t.name in emitted:
         lines.append(globals_mirror_c(report.globals_t))
         pairs.append(("struct crossmatch_globals", report.globals_t))
     for c_name, st in pairs:

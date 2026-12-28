@@ -166,7 +166,8 @@ class _Translator:
         ref = n.get("referencedDecl", {})
         if ref.get("kind") == "ParmVarDecl" and ref["name"] in self.params:
             return blood_ident(ref["name"]), self.scalar(node_ctype(n))
-        if ref.get("kind") == "VarDecl" and ref.get("name") in self.constants:
+        if ref.get("kind") in ("VarDecl", "EnumConstantDecl") and (
+                ref.get("name") in self.constants):
             t, v = self.constants[ref["name"]]
             return f"{v}{t}", t
         raise Unsupported(f"reference to {ref.get('kind')} `{ref.get('name')}`")
@@ -520,7 +521,7 @@ class _Statements(_Translator):
         qual = d.get("type", {}).get("qualType", "")
         if "*" in qual:
             raise Unsupported(f"local pointer `{d.get('name')}`")
-        vt = self._local_type(qual)
+        vt = self._local_type(qual, d.get("type"))
         name = self._fresh(d["name"])
         self.locals[d["name"]] = name
         init = d["inner"][0] if d.get("inner") else None
@@ -535,7 +536,7 @@ class _Statements(_Translator):
         text, kind = self.expr(init)
         return [f"let {name}: {bt} = {self.as_value(text, kind, node_ctype(init), vt)}"]
 
-    def _local_type(self, qual: str) -> Any:
+    def _local_type(self, qual: str, tdict: dict[str, Any] | None = None) -> Any:
         from ..vtypes import ArrayT, StructT
 
         bare = " ".join(re.sub(r"\b(const|volatile)\b", " ", qual).split())
@@ -546,7 +547,7 @@ class _Statements(_Translator):
         for st in self._known_structs():
             if bare in (st.c_spelling, st.c_spelling.replace("struct ", "")):
                 return st
-        t = node_ctype({"type": {"qualType": qual}})
+        t = node_ctype({"type": tdict or {"qualType": qual}})
         if t.blood is None:
             raise Unsupported(f"local of type `{qual}`")
         return t if not isinstance(t, StructT) else t
@@ -677,7 +678,7 @@ class _Statements(_Translator):
     def decl_ref(self, n: dict[str, Any]) -> _E:
         ref = n.get("referencedDecl", {})
         name = ref.get("name", "")
-        if ref.get("kind") == "VarDecl" and name in self.constants:
+        if ref.get("kind") in ("VarDecl", "EnumConstantDecl") and name in self.constants:
             t, v = self.constants[name]
             return f"{v}{t}", t
         t = node_ctype(n)
@@ -685,8 +686,59 @@ class _Statements(_Translator):
             raise Unsupported(f"`{name}` is not a scalar here")
         return self.place(n), t.blood
 
+    # -- NULL: pointer parameters are never NULL in a port ----------------------------------
+    # The oracle never passes NULL and the transplant proxy sends NULL calls to the C
+    # original, so inside the port a pointer parameter is always non-NULL.
+    def _pointer_param(self, n: dict[str, Any]) -> str | None:
+        inner = _strip(n)
+        while inner.get("kind") in ("ImplicitCastExpr", "CStyleCastExpr", "ParenExpr") and (
+                inner.get("inner")):
+            inner = inner["inner"][0]
+        name = self._param_name(inner)
+        s = self.shapes.get(name) if name else None
+        return name if s is not None and s.is_pointer else None
+
+    @staticmethod
+    def _is_null(n: dict[str, Any]) -> bool:
+        while n.get("kind") in ("ImplicitCastExpr", "CStyleCastExpr", "ParenExpr") and (
+                n.get("inner")):
+            if n.get("castKind") == "NullToPointer":
+                return True
+            n = n["inner"][0]
+        return n.get("kind") == "IntegerLiteral" and int(n.get("value", 1)) == 0 or (
+            n.get("kind") == "GNUNullExpr")
+
+    def binary(self, n: dict[str, Any]) -> _E:
+        op = n.get("opcode")
+        lhs, rhs = n["inner"]
+        if op in ("==", "!="):
+            for a, b in ((lhs, rhs), (rhs, lhs)):
+                if self._pointer_param(a) and self._is_null(b):
+                    return ("false" if op == "==" else "true"), "bool"
+        if op in ("<<", ">>"):
+            lt, lk = self.expr(lhs)
+            rt, rk = self.expr(rhs)
+            a = self.as_value(lt, lk, node_ctype(lhs))
+            b = self.as_value(rt, rk, node_ctype(rhs))
+            ta = lk if lk != "bool" else self.scalar(node_ctype(lhs))
+            tb = rk if rk != "bool" else self.scalar(node_ctype(rhs))
+            if ta.startswith("f"):
+                raise Unsupported(f"`{op}` on floats")
+            if tb != ta:  # C's shift count may have any integer type; Blood's matches
+                b = f"({b}).to_{ta}()"
+            return f"({a} {op} {b})", ta
+        return super().binary(n)
+
+    def unary(self, n: dict[str, Any]) -> _E:
+        if n.get("opcode") == "!" and self._pointer_param(n["inner"][0]):
+            return "false", "bool"
+        return super().unary(n)
+
     def expr(self, n: dict[str, Any]) -> _E:
         kind = n.get("kind")
+        if kind == "ImplicitCastExpr" and n.get("castKind") == "PointerToBoolean" and (
+                self._pointer_param(n["inner"][0])):
+            return "true", "bool"
         if kind in ("ArraySubscriptExpr", "MemberExpr"):
             t = node_ctype(n)
             if t.blood is None:

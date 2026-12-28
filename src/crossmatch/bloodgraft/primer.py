@@ -7,7 +7,7 @@ that a small model does not have to have seen Blood before.
 
 from __future__ import annotations
 
-PRIMER_VERSION = "blood-0.0.25/2"
+PRIMER_VERSION = "blood-0.0.25/3"
 
 TYPE_TABLE = (
     ("int8_t / signed char", "i8"),
@@ -70,7 +70,9 @@ the result; you get their messages back if you are wrong.
   is still there, so loops over `n` work as in C.
 - A C string `const char *s` arrives as `s: [i8]` (or `[u8]`) that INCLUDES the terminating
   0, so `while s[i] != 0i8 {{ ... }}` reads the same bytes as C.
-- A pointer used as o- A pointer used as o- A pointer used as o- A poin 1: write `q[0u64]`.
+- A pointer used as one value (`*q = ...`) arrives as a slice of length 1: write `q[0u64]`.
+- Pointer parameters are never NULL in the port, because NULL calls stay in C. Drop C's NULL
+  checks: `if (p == NULL) return ERR;` has no Blood counterpart, and `p != NULL` is `true`.
 - Structs keep their C fields: `p.x`, `b.lo.x`, `b.tag[0u64]`. `const S *b` is `b: S`,
   `S *b` is `mut b: S`, and a struct passed by value is `a: S`. Copy before changing a
   by-value struct: `let c = a`. Build one with `Point {{ x: 1i32, y: 2i32 }}`.

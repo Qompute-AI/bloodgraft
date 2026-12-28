@@ -144,3 +144,21 @@ int sum_unknown(const int *p) {
     for (int i = 0; p[i] != 0; i++) s += p[i];
     return s;
 }
+
+/* defensive NULL checks, as real code writes them */
+int same_point(const struct point *a, const struct point *b) {
+    if (a == NULL || b == NULL) {
+        return -1;
+    }
+    if (!a) return -2;
+    return a->x == b->x && a->y == b->y;
+}
+
+/* a shift count of another integer type */
+uint64_t load_be(const uint8_t *p, size_t n) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8 && (size_t)i < n; i++) {
+        v = (v << 8) | p[i];
+    }
+    return v;
+}

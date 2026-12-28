@@ -266,6 +266,7 @@ class _BodyInfo:
     complexity: int = 1
     unsigned_arith: bool = False
     constants: list[str] = dc.field(default_factory=list)
+    enum_constants: list[str] = dc.field(default_factory=list)
     tables: list[str] = dc.field(default_factory=list)
     globals_used: list[str] = dc.field(default_factory=list)
     io_calls: list[str] = dc.field(default_factory=list)
@@ -281,6 +282,7 @@ class _Scanner:
         self.data = data
         self.shapes = shapes
         self.env = TypeEnv(self.top)
+        _annotate_enum_types(root, self.env)
         self.defined = {
             n["name"] for n in self.top
             if n.get("kind") == "FunctionDecl" and _same_file(n.get("_file"), src)
@@ -426,7 +428,9 @@ class _Scanner:
             features=tuple(sorted(features)), complexity=info.complexity,
             unsigned_arith=info.unsigned_arith,
             constants=tuple((n, self.consts[n][0].blood or "", self.consts[n][1])
-                            for n in dict.fromkeys(info.constants)),
+                            for n in dict.fromkeys(info.constants))
+            + tuple((n, "i32", self.env.enum_values[n])
+                    for n in dict.fromkeys(info.enum_constants)),
             ret_vt=ret_vt,
             globals_used=tuple(dict.fromkeys(g for g in info.globals_used if g in self.globals)),
             tables=tuple(dict.fromkeys(info.tables)),
@@ -575,6 +579,9 @@ class _Scanner:
                         info.globals_used.append(gname)
                     else:
                         info.blockers.append(Blocker("global-state", f"`{gname}`"))
+                elif ref.get("kind") == "EnumConstantDecl" and ref.get("name") in (
+                        self.env.enum_values):
+                    info.enum_constants.append(ref["name"])
             elif kind == "ArraySubscriptExpr":
                 base, index = n["inner"][0], n["inner"][1]
                 pname = pointer_param(base)
@@ -692,6 +699,27 @@ class _Scanner:
                                                reads_stdin=reads)
                     changed = True
         return [by_name[f.name] for f in funcs]
+
+
+def _annotate_enum_types(root: dict[str, Any], env: TypeEnv) -> None:
+    """Give every enum-typed node its integer type as `desugaredQualType`, so expression
+    translation sees `unsigned int` where C does."""
+    cache: dict[str, str | None] = {}
+
+    def walk(n: dict[str, Any]) -> None:
+        t = n.get("type")
+        if isinstance(t, dict):
+            q = t.get("qualType", "")
+            if q not in cache:
+                cache[q] = env.enum_underlying(q)
+            under = cache[q]
+            if under is not None:
+                t["desugaredQualType"] = under
+        for c in n.get("inner", []):
+            if isinstance(c, dict):
+                walk(c)
+
+    walk(root)
 
 
 def node_ctype(node: dict[str, Any]) -> CType:

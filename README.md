@@ -53,6 +53,8 @@ written out as a language-aware corpus for small models.
 | mutable globals | fields of `mut g: Globals` |
 | `static const T table[N]` | `const TABLE: [T; N]` |
 | `printf`, `fprintf`, `puts`, `putchar`, `getchar`, ... on stdin, stdout, stderr | `needs { CIo }` |
+| enums | the integer type C gives them (`u32` with no negative value, else `i32`), constants inlined |
+| `if (p == NULL) return ERR;` | dropped: ports never see NULL; the proxy sends NULL calls to C |
 
 Each shape's C ABI was checked against Blood's own `--emit-header` output, and the struct
 layouts are checked again after every build. [ADR 0005](docs/adr/0005-pointers-structs-globals-io.md)

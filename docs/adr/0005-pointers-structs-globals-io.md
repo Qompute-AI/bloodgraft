@@ -74,6 +74,24 @@ printable text (digits, signs, letters, whitespace, punctuation), because parser
 text. Inputs never pass `NULL`, and functions that compare a pointer with `NULL` say so in
 their features.
 
+**Enums** are their integer type: `unsigned int` when no enumerator is negative, `int`
+otherwise, 64 bits when a value needs it, or the fixed underlying type. The scanner writes
+that type into every enum-typed AST node, and enum constants are inlined like `const`s.
+
+**NULL.** A port never sees a NULL pointer: inputs never contain one and the proxy sends
+NULL calls to C. So the rules translate `p == NULL` to `false` and `p != NULL`, `!p` and
+`if (p)` accordingly, and the primer tells models to drop NULL checks. The NULL branch
+keeps running, in C.
+
+**Bounds in the oracle.** Every buffer and string gets one guard element past its end,
+poisoned with `ASAN_POISON_MEMORY_REGION`. ASan allocates at least one byte for
+`malloc(0)`, so without the guard a read of element 0 of an empty buffer looked defined.
+
+**Other files.** A file whose other functions use symbols from other files still links:
+the oracle adds trapping stubs for symbols the linker cannot resolve. The function under
+test never calls them, because calls outside the file are blockers. If one were reached,
+the case would count as a crash.
+
 **Proxy safety.** Before calling Blood, the proxy falls back to the C original when any
 pointer is `NULL`, a signed length is negative, or a mutable buffer overlaps another pointer
 argument. Blood traps on all three, and all three are defined, or at least possible, in C.

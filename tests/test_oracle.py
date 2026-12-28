@@ -178,3 +178,13 @@ def test_float_tolerance_is_counted_in_ulps_not_decimals():
     assert not same(F64, one, 1.0 + 1e-9, ulps=1)
     assert not same(F64, 0.0, 1e-300, ulps=1)
     assert same(F64, -0.0, 0.0, ulps=1)
+
+
+def test_oracle_links_files_that_use_symbols_from_other_files(fixtures):
+    """Regression: a file that calls functions defined elsewhere could not be linked, so no
+    function in it could be checked, even ones that never call out."""
+    rep = scan_file(fixtures / "c" / "links_elsewhere.c")
+    assert not rep.function("uses_other_file").portable
+    fn = rep.function("self_contained")
+    res = Oracle(fn, fixtures / "c" / "links_elsewhere.c").run([(5, 2), (2, 9)])
+    assert [r.value for r in res] == [3, 7]

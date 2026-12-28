@@ -56,8 +56,19 @@ class TypeEnv:
         self.record_typedef: dict[str, str] = {}  # record id -> typedef name
         self._structs: dict[str, StructT] = {}
         self._names: dict[str, str] = {}  # Blood name -> record id, to keep names unique
+        # Every declaration of a struct (forward ones included) -> its tag, because clang
+        # gives `typedef struct foo foo_t;` the forward declaration's id, not the definition's.
+        self.decl_tag: dict[str, str] = {}
+        # Enums: id -> underlying C integer type, `enum tag` -> id, constant -> value.
+        self.enum_by_id: dict[str, str] = {}
+        self.enum_by_tag: dict[str, str] = {}
+        self.enum_values: dict[str, int] = {}
         for n in top:
             kind = n.get("kind")
+            if kind == "EnumDecl":
+                self._enum(n)
+            if kind == "RecordDecl" and n.get("name"):
+                self.decl_tag[n["id"]] = f"{n.get('tagUsed', 'struct')} {n['name']}"
             if kind == "RecordDecl" and n.get("completeDefinition"):
                 self.records_by_id[n["id"]] = n
                 if n.get("name"):
@@ -71,8 +82,56 @@ class TypeEnv:
                         self.record_typedef.setdefault(owned, n["name"])
         self.char_signed = char_is_signed()
 
+    def _enum(self, n: dict[str, Any]) -> None:
+        """Record an enum. Like GCC, clang gives a C enum `unsigned int` when no enumerator is
+        negative and `int` otherwise, widening to 64 bits when a value needs it."""
+        values: list[int] = []
+        nxt = 0
+        for c in n.get("inner", []):
+            if c.get("kind") != "EnumConstantDecl":
+                continue
+            v = nxt
+            for e in c.get("inner", []):
+                if e.get("kind") == "ConstantExpr" and "value" in e:
+                    v = int(e["value"])
+            self.enum_values[c["name"]] = v
+            values.append(v)
+            nxt = v + 1
+        fixed = n.get("fixedUnderlyingType", {}).get("qualType")
+        if fixed:
+            underlying = fixed
+        elif any(v < 0 for v in values):
+            underlying = "int" if min(values) >= -(2**31) and max(values) < 2**31 else "long"
+        else:
+            underlying = "unsigned int" if max(values, default=0) < 2**32 else "unsigned long"
+        self.enum_by_id[n["id"]] = underlying
+        if n.get("name"):
+            self.enum_by_tag[f"enum {n['name']}"] = n["id"]
+
+    def enum_underlying(self, text: str) -> str | None:
+        """The integer type behind an enum spelling (`enum x`, or a typedef of one)."""
+        bare = " ".join(_QUAL.sub(" ", text).split())
+        seen: set[str] = set()
+        while bare not in seen:
+            seen.add(bare)
+            if bare in self.enum_by_tag:
+                return self.enum_by_id[self.enum_by_tag[bare]]
+            owned = self.typedef_record.get(bare)
+            if owned in self.enum_by_id:
+                return self.enum_by_id[owned]
+            if bare in self.typedefs:
+                bare = " ".join(_QUAL.sub(" ", self.typedefs[bare]).split())
+                continue
+            break
+        return None
+
     # -- public ---------------------------------------------------------------------------
     def scalar(self, text: str) -> CType:
+        under = self.enum_underlying(text)
+        if under is not None:
+            t = parse_ctype(under)
+            return dc.replace(t, text=text.strip(), volatile=bool(re.search(r"\bvolatile\b",
+                                                                            text)))
         t = parse_ctype(self._resolve_text(text))
         if t.plain_char:
             t = dc.replace(t, signed=self.char_signed)
@@ -99,8 +158,13 @@ class TypeEnv:
             if leaf_count(arr) > 4096:
                 raise Unresolved("array-too-large", f"`{raw}`")
             return arr
+        if self.enum_underlying(bare) is not None:
+            t = self.scalar(raw)
+            if t.volatile:
+                raise Unresolved("volatile", f"`{raw}`")
+            return t
         rec = self._record_for(bare)
-        if rec is not None:
+        if rec is not None and rec not in self.enum_by_id:
             return self._struct(rec)
         if bare in self.typedefs:
             target = self.typedefs[bare]
@@ -160,14 +224,27 @@ class TypeEnv:
             "char", "signed char", "unsigned char")
         return PointerT(pointee, const, raw, is_char=is_char)
 
+    def _canonical(self, rec_id: str) -> str:
+        """The id of the complete definition for any declaration of a struct."""
+        if rec_id in self.records_by_id:
+            return rec_id
+        tag = self.decl_tag.get(rec_id)
+        if tag and tag in self.records_by_tag:
+            return self.records_by_tag[tag]
+        raise Unresolved("incomplete-struct",
+                         f"`{tag or 'struct'}` is not defined in this file (an opaque type)")
+
     def _struct(self, rec_id: str) -> StructT:
+        rec_id = self._canonical(rec_id)
         if rec_id in self._structs:
             return self._structs[rec_id]
         node = self.records_by_id[rec_id]
         if node.get("tagUsed") == "union":
             raise Unresolved("union", "unions have no Blood shape yet")
         tag = node.get("name")
-        typedef = self.record_typedef.get(rec_id)
+        typedef = self.record_typedef.get(rec_id) or next(
+            (t for t, r in self.typedef_record.items()
+             if self.decl_tag.get(r) and self.decl_tag.get(r) == self.decl_tag.get(rec_id)), None)
         c_spelling = f"struct {tag}" if tag else (typedef or "")
         if not c_spelling:
             raise Unresolved("anonymous-struct", "anonymous struct without a typedef")

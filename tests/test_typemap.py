@@ -87,3 +87,21 @@ def test_only_literal_const_integers_can_be_inlined(tmp_path):
     assert rep.function("fb").constants == (("B", "u32", 7),)
     assert rep.function("fg").needs_globals  # a mutable global is state, passed as Globals
     assert "global-state" in [b.code for b in rep.function("fc").blockers]
+
+
+def test_a_typedef_of_a_forward_declared_struct_resolves_to_its_definition(tmp_path):
+    """Regression: clang gives the typedef the forward declaration's id, not the definition's."""
+    from crossmatch.bloodtyping import scan_file
+
+    src = tmp_path / "fwd.c"
+    src.write_text(
+        "typedef struct foo foo_t;\nstruct foo { int x; int y; };\n"
+        "typedef struct opaque opaque_t;\n"
+        "int sum(const foo_t *f) { return f->x + f->y; }\n"
+        "int use(opaque_t *o) { return o != 0; }\n"
+    )
+    rep = scan_file(src)
+    fn = rep.function("sum")
+    assert fn.portable
+    assert fn.blood_signature == "fn sum(f: FooT) -> i32"
+    assert not rep.function("use").portable
