@@ -385,9 +385,9 @@ class Oracle:
             san = work / "san"
             env = {
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                "ASAN_OPTIONS": f"detect_leaks=0:allocator_may_return_null=1:symbolize=0:"
+                "ASAN_OPTIONS": f"detect_leaks=0:allocator_may_return_null=1:symbolize=0:abort_on_error=0:"
                                 f"log_path={san}",
-                "UBSAN_OPTIONS": f"print_stacktrace=0:symbolize=0:log_path={san}",
+                "UBSAN_OPTIONS": f"print_stacktrace=0:symbolize=0:abort_on_error=0:log_path={san}",
                 "CM_CASE_TIMEOUT_MS": str(int(self.timeout * 1000)),
             }
             argv = [str(exe), str(work / "cases"), str(work)]

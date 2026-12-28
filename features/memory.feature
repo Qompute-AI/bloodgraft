@@ -32,6 +32,10 @@ Feature: Ports of pointer, struct, global and I/O functions are verified like an
       | warn        |
       | echo_upper  |
 
+  Scenario: The rules draft every portable function, and each one is verified against C
+    When I graft every function by rule and verify against C
+    Then every portable function is "verified"
+
   Scenario: A port that calls another verified port is verified after it
     When I graft the hand-written body of "box_area"
     And I graft the hand-written body of "box_grow"

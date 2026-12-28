@@ -26,9 +26,14 @@ Feature: BloodGraft writes the Blood side of a port
       | dist32   |
       | shl32    |
 
-  Scenario: Loops are left for the model, with the reason
+  Scenario: Loops are drafted by the statement rules, copying assigned parameters
     When I draft "gcd" by rule
-    Then the draft fails because "WhileStmt"
+    Then the draft succeeds
+    And the draft contains "let a_v = a"
+
+  Scenario: Hidden state is left as a stub, with the reason
+    When I draft "next_id" by rule
+    Then the draft fails because "static-local"
 
   Scenario: Priming writes a trapping stub for every portable function
     When I prime a port package
@@ -61,7 +66,7 @@ Feature: BloodGraft writes the Blood side of a port
     And the status of "dist32" is "verified"
     And the status of "fib" is "verified"
     And the status of "below_limit" is "verified"
-    And the status of "gcd" is "stub"
+    And the status of "gcd" is "verified"
 
   @blood
   Scenario: A model loop repairs a wrong body using the counterexample

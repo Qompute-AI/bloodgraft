@@ -49,9 +49,11 @@ class DraftRequest:
     callees: dict[str, str]  # Blood signatures of already-ported callees
     history: tuple[tuple[str, Feedback], ...] = ()  # (body tried, why it failed)
     attempt: int = 1
+    callee_functions: dict[str, CFunction] = dc.field(default_factory=dict, compare=False)
+    report: Any = dc.field(default=None, compare=False)  # ScanReport, for types in the prompt
 
     def user_message(self) -> str:
-        fn = self.function
+        fn = self.function  # noqa: F841 - used below
         parts = [
             f"Port this C function to Blood.\n\n```c\n{fn.source}\n```\n",
             f"Blood signature (fixed, write only the body):\n```blood\n"
@@ -63,6 +65,12 @@ class DraftRequest:
             rows = "\n".join(f"- `{n}` is `{v}{t}`" for n, t, v in fn.constants)
             parts.append("It reads these C constants. Blood has no such names: write the "
                          f"values as typed literals.\n{rows}\n")
+        notes = _param_notes(fn)
+        if notes:
+            parts.append("Parameters:\n" + "\n".join(notes) + "\n")
+        types = _type_context(fn, self.report)
+        if types:
+            parts.append(f"Blood types and constants you can use:\n```blood\n{types}\n```\n")
         if self.callees:
             sigs = "\n".join(self.callees.values())
             parts.append(f"Already ported, callable by name:\n```blood\n{sigs}\n```\n")
@@ -82,6 +90,71 @@ class DraftRequest:
         ]
 
 
+def _param_notes(fn: CFunction) -> list[str]:
+    from ..vtypes import blood_type
+
+    notes = []
+    if fn.needs_globals:
+        names = ", ".join(f"`{f.name}`" for f in fn.globals_t.fields) if fn.globals_t else ""
+        notes.append(f"- `g: Globals` holds the C globals {names}; read and write `g.<name>`.")
+    for p in fn.params:
+        s = p.shape
+        if s is None or s.kind == "scalar":
+            continue
+        name = p.blood_name
+        if s.kind == "struct":
+            how = {"value": "by value (copy it before changing it)",
+                   "in": "through a const pointer", "inout": "through a pointer you may change"}
+            notes.append(f"- `{name}: {blood_type(s.vt)}` is the C struct passed {how[s.mode]}.")
+        elif s.kind == "cstring":
+            notes.append(f"- `{name}` is the C string `{p.name}`, including its terminating 0.")
+        elif s.fixed:
+            notes.append(f"- `{name}` is the {s.fixed} element(s) C reaches through `{p.name}`"
+                         + (" (write them)." if s.mutable else "."))
+        else:
+            notes.append(f"- `{name}` is the C buffer `{p.name}` with `{s.length}` elements"
+                         + (" (write them)." if s.mutable else "."))
+    if fn.needs_io:
+        notes.append("- The function does I/O: use only the `io_` helpers from the primer.")
+    return notes
+
+
+def _type_context(fn: CFunction, report: Any) -> str:
+    """Blood definitions of the structs, Globals and tables this function can see."""
+    if report is None:
+        return ""
+    from .port import render_types
+
+    text = render_types(report)
+    body = text.split("namespace port", 1)[-1].strip()
+    if not body:
+        return ""
+    needed = set()
+    from ..vtypes import ArrayT, StructT
+
+    def visit(t: Any) -> None:
+        if isinstance(t, StructT):
+            needed.add(t.name)
+            for f in t.fields:
+                visit(f.type)
+        elif isinstance(t, ArrayT):
+            visit(t.elem)
+
+    for p in fn.params:
+        if p.shape is not None:
+            visit(p.shape.vt)
+    visit(fn.ret_vt)
+    if fn.needs_globals and fn.globals_t is not None:
+        visit(fn.globals_t)
+    blocks = [b for b in body.split("\n\n") if b.strip()]
+    keep = []
+    for b in blocks:
+        m = re.search(r"pub (?:struct|const) (\w+)", b)
+        if m and (m.group(1) in needed or m.group(1) in fn.tables):
+            keep.append(b.strip())
+    return "\n\n".join(keep)
+
+
 class Drafter(Protocol):
     def propose(self, request: DraftRequest) -> str | None: ...
 
@@ -97,7 +170,9 @@ class RuleDrafter:
     """The mechanical rules from `rules.py`; proposes nothing for what they cannot do."""
 
     def propose(self, request: DraftRequest) -> str | None:
-        return draft_function(request.function).body if request.attempt == 1 else None
+        if request.attempt != 1:
+            return None
+        return draft_function(request.function, request.callee_functions).body
 
 
 class ScriptedDrafter:
@@ -345,13 +420,16 @@ def run_loop(
     callees: dict[str, str] | None = None,
     max_attempts: int = 4,
     on_attempt: Callable[[Attempt], None] | None = None,
+    callee_functions: dict[str, CFunction] | None = None,
+    report: Any = None,
 ) -> LoopOutcome:
     """Drive one function from stub to verified, or give up after `max_attempts`."""
     history: list[tuple[str, Feedback]] = []
     attempts: list[Attempt] = []
     previous = package.body(fn.name)
     for n in range(1, max_attempts + 1):
-        req = DraftRequest(fn, callees or {}, tuple(history), n)
+        req = DraftRequest(fn, callees or {}, tuple(history), n, callee_functions or {},
+                           report if report is not None else getattr(judge, "report", None))
         try:
             raw = drafter.propose(req)
         except DrafterError as exc:

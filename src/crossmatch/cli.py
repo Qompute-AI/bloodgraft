@@ -48,8 +48,23 @@ def _out(args: argparse.Namespace, data: Any, text: str) -> None:
         print(text)
 
 
+def _shapes(args: argparse.Namespace) -> dict[str, str]:
+    """Shape overrides: those stored in the port's manifest, then those on the command line."""
+    shapes: dict[str, str] = {}
+    port = getattr(args, "port", None)
+    if port is not None and (Path(port) / "crossmatch.json").exists():
+        shapes.update(json.loads((Path(port) / "crossmatch.json").read_text()).get("shapes", {}))
+    for spec in getattr(args, "shape", None) or []:
+        key, sep, value = spec.partition("=")
+        if not sep or "." not in key:
+            raise SystemExit(f"--shape {spec!r}: expected FUNCTION.PARAM=len:NAME|fixed:N|"
+                             "cstring|single")
+        shapes[key] = value
+    return shapes
+
+
 def _scan(args: argparse.Namespace):
-    return scan_file(args.source, [Path(d) for d in args.include], args.define)
+    return scan_file(args.source, [Path(d) for d in args.include], args.define, _shapes(args))
 
 
 def _config(args: argparse.Namespace) -> CheckConfig:
@@ -131,6 +146,10 @@ def cmd_prime(args: argparse.Namespace) -> int:
     rep = _scan(args)
     tc = Toolchain.find(args.blood)
     pkg = PortPackage.prime(rep, args.port, tc.version if tc else None, args.name)
+    shapes = _shapes(args)
+    if shapes:
+        pkg.manifest["shapes"] = shapes
+        pkg.save()
     counts: dict[str, int] = {}
     for n in pkg.names():
         counts[pkg.status(n)] = counts.get(pkg.status(n), 0) + 1
@@ -164,7 +183,7 @@ def _progress(args: argparse.Namespace):
 def cmd_draft(args: argparse.Namespace) -> int:
     rep = _scan(args)
     pkg = PortPackage.load(args.port)
-    judge = Judge(_toolchain(args), pkg, Path(rep.path), _config(args))
+    judge = Judge(_toolchain(args), pkg, Path(rep.path), _config(args), report=rep)
     outcomes = graft_all(rep, pkg, RuleDrafter(), judge, max_attempts=1,
                          only=args.only or None, on_attempt=_progress(args))
     return _report_outcomes(args, pkg, outcomes)
@@ -180,7 +199,7 @@ def cmd_loop(args: argparse.Namespace) -> int:
                                       allow_remote=args.allow_remote, timeout=args.model_timeout,
                                       max_tokens=args.max_tokens or None,
                                       template_kwargs=_kv(args.template_kwarg))
-    judge = Judge(_toolchain(args), pkg, Path(rep.path), _config(args))
+    judge = Judge(_toolchain(args), pkg, Path(rep.path), _config(args), report=rep)
     outcomes = graft_all(rep, pkg, drafter, judge, max_attempts=args.attempts,
                          only=args.only or None, on_attempt=_progress(args))
     if args.corpus:
@@ -200,7 +219,14 @@ def cmd_check(args: argparse.Namespace) -> int:
     if not built.ok or built.library is None:
         print(built.output, file=sys.stderr)
         return 1
+    from .bloodtransplant.layout import check_layout
+
     cfg = _config(args)
+    if built.header is not None:
+        bad = check_layout(rep, built.header, pkg.root / "build", cfg.include_dirs, cfg.defines)
+        if bad:
+            print("Blood struct layout differs from C:\n" + bad, file=sys.stderr)
+            return 1
     results = {}
     failed = 0
     for name in pkg.names("drafted", "verified", "differs"):
@@ -226,8 +252,8 @@ def cmd_prompt(args: argparse.Namespace) -> int:
     fn = rep.function(args.function)
     callees = {c: rep.function(c).blood_signature or ""
                for c in rep.graph.callees(fn.name) if c != fn.name}
-    print(json.dumps({"function": fn.name, "messages": DraftRequest(fn, callees).messages()},
-                     indent=2))
+    req = DraftRequest(fn, callees, report=rep)
+    print(json.dumps({"function": fn.name, "messages": req.messages()}, indent=2))
     return 0
 
 
@@ -291,6 +317,9 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("-D", "--define", action="append", default=[], help="preprocessor define")
         sp.add_argument("--json", action="store_true", help="machine-readable output")
         sp.add_argument("--blood", help="path to the blood compiler")
+        if source:
+            sp.add_argument("--shape", action="append", default=[], metavar="FN.PARAM=SPEC",
+                            help="pointer shape override: len:NAME, fixed:N, cstring or single")
 
     def checking(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--seed", type=int, default=0)

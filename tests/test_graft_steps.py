@@ -44,6 +44,11 @@ def _draft_ok(ctx):
     assert ctx["draft"].ok, ctx["draft"].reason
 
 
+@then(parsers.parse('the draft contains "{text}"'))
+def _draft_contains(ctx, text):
+    assert text in ctx["draft"].body
+
+
 @then(parsers.parse('the draft fails because "{text}"'))
 def _draft_fails(ctx, text):
     assert not ctx["draft"].ok

@@ -35,7 +35,7 @@ def _scan(ctx):
 
 @given("I prime a port package")
 def _prime(ctx):
-    ctx["pkg"] = PortPackage.prime(ctx["report"], ctx["tmp"] / "port", "0.0.25")
+    ctx["pkg"] = PortPackage.prime(ctx["report"], ctx["tmp"] / f"port_{ctx['path'].stem}", "0.0.25")
 
 
 @given(parsers.parse('"{a}" and "{b}" are marked verified'))
@@ -108,6 +108,24 @@ def _on(ctx, text):
 @then(parsers.parse('with the transplant off the program prints "{text}"'))
 def _off(ctx, text):
     assert _run(ctx, "off") == text
+
+
+@then("the program prints the same with the transplant on and off")
+def _same_both(ctx):
+    env_on = {**os.environ, "CROSSMATCH_TRANSPLANT": "on"}
+    env_off = {**os.environ, "CROSSMATCH_TRANSPLANT": "off"}
+    on = subprocess.run([str(ctx["exe"])], capture_output=True, text=True, env=env_on)
+    off = subprocess.run([str(ctx["exe"])], capture_output=True, text=True, env=env_off)
+    assert on.returncode == 0, on.stderr
+    assert off.returncode == 0, off.stderr
+    assert on.stdout == off.stdout, (on.stdout, off.stdout)
+    assert on.stderr == off.stderr
+    assert "count 3" in on.stdout and "self 22 44 66" in on.stdout
+
+
+@then("every portable function is routed")
+def _all_routed(ctx):
+    assert set(ctx["plan"].routed) == {f.name for f in ctx["report"].portable()}, ctx["plan"].kept
 
 
 @then(parsers.parse('"{a}" and "{b}" are routed'))

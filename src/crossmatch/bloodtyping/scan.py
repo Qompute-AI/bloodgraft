@@ -414,7 +414,7 @@ class _Scanner:
         if ret_c.kind == "void" and not has_effect:
             blockers.append(Blocker("void-return", "returns nothing and changes nothing visible"))
         features = set(info.features)
-        for name, use in info.uses.items():
+        for use in info.uses.values():
             if use.null_check:
                 features.add("null-check")
             if use.arithmetic:
@@ -469,10 +469,10 @@ class _Scanner:
         elem: VT = t.pointee
         if override:
             return self._override(fname, name, override, elem, mode, all_params, t)
-        if not use.dynamic_index and not use.arithmetic and not use.passed:
-            if use.literal_indices or use.deref:
-                n = max(use.literal_indices | ({0} if use.deref else set())) + 1
-                return Shape("buffer", elem, mode, fixed=n), None
+        single_use = not use.dynamic_index and not use.arithmetic and not use.passed
+        if single_use and (use.literal_indices or use.deref):
+            n = max(use.literal_indices | ({0} if use.deref else set())) + 1
+            return Shape("buffer", elem, mode, fixed=n), None
         length = self._length_param(name, p, all_params)
         if length is not None:
             return Shape("buffer", elem, mode, length=length), None

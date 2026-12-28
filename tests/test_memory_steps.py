@@ -60,6 +60,26 @@ def _graft_wrong(ctx, blood_bin, name):
     _graft(ctx, blood_bin, name, f"WRONG {name}")
 
 
+@when("I graft every function by rule and verify against C")
+def _graft_rules(ctx, blood_bin):
+    from crossmatch.bloodgraft import RuleDrafter
+    from crossmatch.bloodgraft.pipeline import graft_all
+
+    judge = Judge(Toolchain.find(blood_bin), ctx["pkg"], ctx["path"],
+                  CheckConfig(seed=5, timeout=2, n_random=120), report=ctx["report"])
+    ctx["outcomes"] = graft_all(ctx["report"], ctx["pkg"], RuleDrafter(), judge, max_attempts=1)
+
+
+@then(parsers.parse('every portable function is "{status}"'))
+def _every(ctx, status):
+    wrong = {}
+    for fn in ctx["report"].portable():
+        if ctx["pkg"].status(fn.name) != status:
+            o = ctx["outcomes"].get(fn.name)
+            wrong[fn.name] = [(a.stage, a.feedback[:400]) for a in o.attempts] if o else "skipped"
+    assert not wrong, wrong
+
+
 @then(parsers.parse('the loop ends "{status}"'))
 def _ends(ctx, status):
     o = ctx["outcome"]

@@ -23,6 +23,29 @@ LDFLAGS += -Lports/parse/build -lparse_port -Wl,-rpath,@loader_path/../ports/par
 Callers keep calling `parse_header(...)`. The proxy calls `cm_parse_header` in Blood, or the
 renamed original when `CROSSMATCH_TRANSPLANT=off` is set. Run your test suite both ways.
 
+### Pointers, structs, globals and I/O
+
+`crossmatch scan` prints the Blood signature it chose for each function, using the shapes
+in [ADR 0005](adr/0005-pointers-structs-globals-io.md). When it cannot tell how many
+elements a pointer reaches, it blocks the function and names the fix:
+
+```text
+blocked   sum_unknown   pointer-length-unknown: param `p`: cannot tell how many elements
+          `const int *` points to; pass --shape sum_unknown.p=len:PARAM, fixed:N, cstring or single
+```
+
+Overrides are `FUNCTION.PARAM=len:OTHER_PARAM`, `fixed:N`, `cstring` or `single`. Give them to
+`prime`, which stores them in the port's manifest so later commands use them too:
+
+```sh
+crossmatch prime src/sum.c ports/sum --shape sum_unknown.p=fixed:8
+```
+
+The proxy keeps the C behavior where Blood would trap. It calls the original C function when
+a pointer argument is `NULL`, a signed length is negative, or a mutable buffer overlaps
+another pointer argument. Globals are copied into Blood and back around each call. Output
+goes through the process's own `stdio`, so lines from C and from Blood stay in order.
+
 To gate CI, run `crossmatch check src/parse.c ports/parse`. It exits non-zero when any
 drafted or verified port disagrees with the current C, so a change to the original that the
 port did not follow fails the build.

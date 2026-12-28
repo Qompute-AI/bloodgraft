@@ -220,10 +220,8 @@ def _cstring(t: CType, rng: random.Random, mode: str, k: int) -> list[int]:
         snip = _TEXT_SNIPPETS[k % len(_TEXT_SNIPPETS)]
         return [_as_elem(t, b) for b in snip]
     n = rng.choice((0, 1, 2, 3, 5, 8, 12, 24))
-    if rng.random() < 0.75:
-        raw = _text_bytes(rng, n)
-    else:
-        raw = [rng.randint(1, 255) for _ in range(n)]
+    text = rng.random() < 0.75
+    raw = _text_bytes(rng, n) if text else [rng.randint(1, 255) for _ in range(n)]
     return [_as_elem(t, b) for b in raw if b != 0]
 
 

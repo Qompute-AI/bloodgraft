@@ -103,7 +103,8 @@ class TypeEnv:
         if rec is not None:
             return self._struct(rec)
         if bare in self.typedefs:
-            return self.resolve(self.typedefs[bare] if not const else "const " + self.typedefs[bare])
+            target = self.typedefs[bare]
+            return self.resolve("const " + target if const else target)
         t = self.scalar(raw)
         if t.kind in ("int", "float", "bool"):
             if t.blood is None:

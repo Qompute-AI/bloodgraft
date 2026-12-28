@@ -14,8 +14,16 @@ from typing import Any
 
 from ..model import CFunction
 from .candidate import Candidate, CandidateError
-from .codec import Case, FnSpec, decode_observation, encode_case, first_difference, \
-    observation_key, render_case, render_leaf
+from .codec import (
+    Case,
+    FnSpec,
+    decode_observation,
+    encode_case,
+    first_difference,
+    observation_key,
+    render_case,
+    render_leaf,
+)
 from .inputs import generate_cases
 from .oracle import Oracle, OracleError
 

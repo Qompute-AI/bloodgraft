@@ -69,6 +69,10 @@ class Toolchain:
         )
 
     def check(self, package: Path) -> CheckResult:
+        package = Path(package).resolve()
+        return self._check_retrying(package)
+
+    def _check_retrying(self, package: Path) -> CheckResult:
         """Type-check and ownership-check a package (`blood --json check`).
 
         Blood 0.0.25 sometimes reports `source was superseded by a newer owner` when a check
@@ -93,8 +97,13 @@ class Toolchain:
         return CheckResult(False, (proc.stdout + proc.stderr).strip().splitlines()[-20:])
 
     def build_cdylib(self, package: Path, out_dir: Path, name: str) -> BuildResult:
-        """Build the package as a shared library and emit its C11 header."""
-        out_dir = Path(out_dir)
+        """Build the package as a shared library and emit its C11 header.
+
+        `blood` runs with the package as its working directory, so every path given to it
+        is made absolute first.
+        """
+        package = Path(package).resolve()
+        out_dir = Path(out_dir).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
         lib = out_dir / f"lib{name}.dylib"
         header = out_dir / f"{name}.h"

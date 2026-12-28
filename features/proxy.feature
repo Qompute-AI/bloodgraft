@@ -25,6 +25,17 @@ Feature: BloodTransplant routes callers to verified ports through a proxy
     And with the transplant off the program prints "9 10 1 50"
 
   @blood
+  Scenario: A program using pointers, structs, globals and I/O runs on Blood unchanged
+    Given the C fixture "mem.c"
+    And I scan it
+    And I prime a port package
+    When I graft every function by rule and verify against C
+    And I plan the transplant
+    And I build "mem_main.c" against the transplanted source and the Blood library
+    Then the program prints the same with the transplant on and off
+    And every portable function is routed
+
+  @blood
   Scenario: A program runs on real Blood ports with unchanged output
     When I graft every function by rule and verify against C
     And I plan the transplant

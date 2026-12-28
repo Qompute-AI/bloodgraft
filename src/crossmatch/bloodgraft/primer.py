@@ -7,7 +7,7 @@ that a small model does not have to have seen Blood before.
 
 from __future__ import annotations
 
-PRIMER_VERSION = "blood-0.0.25/1"
+PRIMER_VERSION = "blood-0.0.25/2"
 
 TYPE_TABLE = (
     ("int8_t / signed char", "i8"),
@@ -35,6 +35,9 @@ the result; you get their messages back if you are wrong.
 
 ## Syntax
 - No semicolons. `let` declares a mutable variable: `let t = a % b`. There is no `mut` on locals.
+- To change a variable, assign without `let`: `n = n + 1i32`. Writing `let n = n + 1i32`
+  inside a block makes a NEW `n` that disappears at the end of the block, so a loop that
+  counts that way never ends.
 - `if` and `match` are expressions: `if a > b {{ a }} else {{ b }}`. The last expression of a
   block is its value, so there is usually no `return`. Use `return x` only for early exit.
 - Integer literals need a type suffix: `0u32`, `1i64`, `255u8`. Floats too: `1.5f64`.
@@ -61,9 +64,36 @@ the result; you get their messages back if you are wrong.
 - Floating point is compared bit for bit, except that every NaN equals every NaN. Do not
   reorder additions or multiplications; `a * b + c` and `c + a * b` can differ in the last bit.
 
+## Memory, structs, globals and I/O (the signature tells you which apply)
+- A C buffer `T *p` with a length arrives as a slice: `p: [T]` (read-only) or `mut p: [T]`.
+  Index it with a `u64`: `p[i]`, and `p.len()` is its element count. The C length parameter
+  is still there, so loops over `n` work as in C.
+- A C string `const char *s` arrives as `s: [i8]` (or `[u8]`) that INCLUDES the terminating
+  0, so `while s[i] != 0i8 {{ ... }}` reads the same bytes as C.
+- A pointer used as o- A pointer used as o- A pointer used as o- A poin 1: write `q[0u64]`.
+- Structs keep their C fields: `p.x`, `b.lo.x`, `b.tag[0u64]`. `const S *b` is `b: S`,
+  `S *b` is `mut b: S`, and a struct passed by value is `a: S`. Copy before changing a
+  by-value struct: `let c = a`. Build one with `Point {{ x: 1i32, y: 2i32 }}`.
+- Mutable C globals are fields of the first parameter `mut g: Globals`: read and write
+  `g.counter`, `g.hist[i]`. Pass it on to ports that need it: `other(mut g, x)`.
+- Constant tables keep their C names: `HEX[(b & 15u8).to_u64()]`.
+- Fixed arrays are `[T; N]`: `let buf: [u8; 4] = [0u8; 4]`.
+- Pass slices and structs on to other ports by name: `count(p, n)`, `fill(mut out, n, v)`.
+- A function without a return type ends without a value. Use `return` to leave early.
+- Output and input go only through these helpers; `fd` is `1i32` for stdout, `2i32` for stderr:
+  `io_put_str(fd, "text")`  `io_put_bytes(fd, bytes)`  `io_put_char(fd, c) -> i32`
+  `io_put_i64(fd, v, width, zero, left)` for `%d`  `io_put_u64(...)` for `%u`
+  `io_put_hex(fd, v, width, zero, left, upper)` for `%x`/`%X`  `io_put_oct(...)` for `%o`
+  `io_put_c(fd, c, width, left)` for `%c`  `io_put_s(fd, s, width, left)` for `%s`
+  `io_get_char() -> i32` for `getchar()` (`-1` at the end of input).
+  `printf("x=%5d\n", v)` is `io_put_str(1i32, "x=")`,
+  `io_put_i64(1i32, v.to_i64(), 5u64, false, false)`, `io_put_str(1i32, "\n")`.
+  `%d` takes the value as `i64` and `%u`/`%x` as `u64`: convert through the C argument's
+  width first, so `%u` of an `int` -1 is `(v.to_u32()).to_u64()`. In Blood strings, write
+  `$` as `$$`.
+
 ## What is not allowed
-- Pointers, global state, I/O and calls to functions that are not ported yet. If the C needs
-  them, say so instead of guessing.
+- Calls to functions that are not ported yet, and any I/O except the helpers above.
 - Changing the signature. You only write the body.
 
 ## Output format

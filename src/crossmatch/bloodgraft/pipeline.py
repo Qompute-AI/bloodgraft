@@ -48,6 +48,8 @@ def graft_all(
                 if on_attempt:
                     on_attempt(_n, a)
 
-            outcomes[name] = run_loop(fn, package, drafter, judge, callees, max_attempts, relay)
+            funcs = {c: report.function(c) for c in report.graph.callees(name) if c != name}
+            outcomes[name] = run_loop(fn, package, drafter, judge, callees, max_attempts, relay,
+                                      callee_functions=funcs, report=report)
     package.save()
     return outcomes

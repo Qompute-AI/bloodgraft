@@ -270,7 +270,9 @@ class Shape:
 
     @property
     def is_pointer(self) -> bool:
-        return self.kind in ("buffer", "cstring") or (self.kind == "struct" and self.mode != "value")
+        if self.kind in ("buffer", "cstring"):
+            return True
+        return self.kind == "struct" and self.mode != "value"
 
     def blood_type(self) -> str:
         if self.kind in ("buffer", "cstring"):
