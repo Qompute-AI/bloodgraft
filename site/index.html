@@ -101,7 +101,7 @@ count_lines  <span class="ok">verified</span> after 2 attempts   <span class="di
 
 <section class="limits">
   <h2>Honest limits</h2>
-  <p>Blood is pre-alpha (tested with 0.0.25), and so is Crossmatch. Pointer returns, pointers inside structs, unions, <code>static</code> locals, allocation, file I/O, inexact libm functions and calls into other files are still blocked. On the sentientNS kernels, 189 of 241 portable functions are verified by rule. Agreement on generated inputs is strong evidence, not a proof. The oracle runs the C under test inside a sandbox, so use it on code you trust.</p>
+  <p>Blood is pre-alpha (tested with 0.0.25), and so is Crossmatch. Pointer returns, pointers inside structs, unions, <code>static</code> locals, allocation, file I/O, and inexact libm functions are still blocked. Calls into other files are imported one level deep. On the sentientNS kernels, 200 of 259 portable functions are verified by rule. Agreement on generated inputs is strong evidence, not a proof. The oracle runs the C under test inside a sandbox, so use it on code you trust.</p>
 </section>
 </main>
 

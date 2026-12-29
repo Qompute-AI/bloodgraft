@@ -8,6 +8,13 @@ Feature: The crossmatch command line
     And the output contains "blocked   next_id"
     And the output contains "can be ported"
 
+  Scenario: scan --link imports calls into another file
+    When I run "crossmatch scan tests/fixtures/c/xfile/main.c --link tests/fixtures/c/xfile/geom.c"
+    Then the exit code is 0
+    And the output contains "portable  scaled_twice"
+    And the output contains "(from geom.c)"
+    And the output contains "functions are imported from linked files"
+
   Scenario: scan --json is a stable, parseable report
     When I run "crossmatch scan tests/fixtures/c/arith.c --json"
     Then the output is JSON with "schema" equal to "crossmatch.scan/2"

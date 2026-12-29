@@ -89,6 +89,8 @@ class ScanReport:
     globals: tuple[GlobalVar, ...] = ()
     tables: dict[str, tuple[ArrayT, list[Any]]] = dc.field(default_factory=dict)
     char_signed: bool = True
+    # Other C files linked in: functions imported from them keep their own `file`.
+    links: tuple[str, ...] = ()
 
     def function(self, name: str) -> CFunction:
         for f in self.functions:
@@ -99,6 +101,10 @@ class ScanReport:
     def portable(self) -> list[CFunction]:
         return [f for f in self.functions if f.portable]
 
+    def imported(self, fn: CFunction) -> bool:
+        """True for a function brought in from a linked file."""
+        return bool(fn.file) and Path(fn.file).resolve() != Path(self.path).resolve()
+
     def global_var(self, name: str) -> GlobalVar:
         for g in self.globals:
             if g.name == name:
@@ -108,20 +114,23 @@ class ScanReport:
     def to_dict(self) -> dict[str, Any]:
         from ..vtypes import blood_type
 
+        own = [f for f in self.functions if not self.imported(f)]
         return {
             "schema": "crossmatch.scan/2",
             "path": self.path,
             "sha256": self.sha256,
             "char_signed": self.char_signed,
+            "links": list(self.links),
             "functions": [f.to_dict() for f in self.functions],
             "structs": [s.to_dict() for s in self.structs],
             "globals": [g.to_dict() for g in self.globals],
             "tables": {n: blood_type(t) for n, (t, _) in self.tables.items()},
             "graph": self.graph.to_dict(),
             "summary": {
-                "functions": len(self.functions),
-                "portable": len(self.portable()),
-                "blocked": len(self.functions) - len(self.portable()),
+                "functions": len(own),
+                "portable": sum(f.portable for f in own),
+                "blocked": sum(not f.portable for f in own),
+                "imported": len(self.functions) - len(own),
             },
         }
 
@@ -131,15 +140,40 @@ def scan_file(
     include_dirs: Sequence[Path] = (),
     defines: Sequence[str] = (),
     shapes: Mapping[str, str] | None = None,
+    link: Sequence[str | os.PathLike[str]] = (),
 ) -> ScanReport:
     """Scan one C file. `shapes` maps `FUNCTION.PARAM` to `len:NAME`, `fixed:N`, `cstring`
-    or `single`, overriding the inferred length of a pointer parameter."""
+    or `single`, overriding the inferred length of a pointer parameter. `link` names other
+    C files of the same program: a call to one of their non-static functions imports that
+    function, and the functions of its own file it calls, instead of blocking the caller."""
     src = Path(path).resolve()
     data = src.read_bytes()
     root = dump_ast(src, include_dirs, defines)
     scanner = _Scanner(root, src, data, dict(shapes or {}))
     scanner.include_dirs, scanner.defines = include_dirs, defines
+    scanner.linked = [_scan_linked(p, include_dirs, defines, shapes)
+                      for p in dict.fromkeys(Path(p).resolve() for p in link) if p != src]
     return scanner.run()
+
+
+_LINK_CACHE: dict[tuple[Any, ...], ScanReport] = {}
+_LINK_CACHE_SIZE = 32
+
+
+def _scan_linked(path: Path, include_dirs: Sequence[Path], defines: Sequence[str],
+                 shapes: Mapping[str, str] | None) -> ScanReport:
+    """Scan a linked file once per content and configuration: scanning a project links the
+    same few files into many callers."""
+    st = path.stat()
+    key = (str(path), st.st_mtime_ns, st.st_size, tuple(map(str, include_dirs)),
+           tuple(defines), tuple(sorted((shapes or {}).items())))
+    rep = _LINK_CACHE.get(key)
+    if rep is None:
+        rep = scan_file(path, include_dirs, defines, shapes)
+        if len(_LINK_CACHE) >= _LINK_CACHE_SIZE:
+            _LINK_CACHE.pop(next(iter(_LINK_CACHE)))
+        _LINK_CACHE[key] = rep
+    return rep
 
 
 def _same_file(a: str | None, b: Path) -> bool:
@@ -284,6 +318,7 @@ class _BodyInfo:
     tables: list[str] = dc.field(default_factory=list)
     globals_used: list[str] = dc.field(default_factory=list)
     io_calls: list[str] = dc.field(default_factory=list)
+    external: list[str] = dc.field(default_factory=list)
     reads_stdin: bool = False
     uses: dict[str, _Use] = dc.field(default_factory=dict)
     assigned_params: set[str] = dc.field(default_factory=set)
@@ -309,6 +344,7 @@ class _Scanner:
         self.tables: dict[str, tuple[ArrayT, list[Any]]] = {}
         self.globals: dict[str, GlobalVar] = {}
         self.global_blockers: dict[str, Blocker] = {}
+        self.linked: list[ScanReport] = []
         self._collect_globals()
 
     # -- globals --------------------------------------------------------------------------
@@ -397,6 +433,7 @@ class _Scanner:
                 continue
             seen.add(n["name"])
             funcs.append(self._function(n))
+        funcs = self._import_linked(funcs)
         funcs = self._propagate(funcs)
         used = [g for g in self.globals.values()
                 if any(g.name in f.globals_used for f in funcs if f.portable)]
@@ -411,8 +448,9 @@ class _Scanner:
         graph = BehaviorGraph.build({f.name: f.calls for f in funcs})
         return ScanReport(
             str(self.src), hashlib.sha256(self.data).hexdigest(), tuple(funcs), graph,
-            structs=tuple(self.env.structs()), globals_t=globals_t, globals=tuple(used),
-            tables=self.tables, char_signed=self.env.char_signed,
+            structs=tuple(self.env.structs()), globals_t=globals_t,
+            globals=tuple(used), tables=self.tables, char_signed=self.env.char_signed,
+            links=tuple(r.path for r in self.linked),
         )
 
     def _function(self, fn: dict[str, Any]) -> CFunction:
@@ -425,6 +463,9 @@ class _Scanner:
         blockers: list[Blocker] = []
         if "..." in qual:
             blockers.append(Blocker("variadic", "variadic functions are not supported"))
+        if fn["name"] == "main":
+            blockers.append(Blocker("entry-point", "`main` is the program's entry point and "
+                                    "stays in C"))
 
         info = self._analyze_body(body, {p["id"]: p["name"] for p in parm_nodes})
 
@@ -485,7 +526,8 @@ class _Scanner:
             globals_used=tuple(dict.fromkeys(g for g in info.globals_used if g in self.globals)),
             tables=tuple(dict.fromkeys(info.tables)),
             needs_io=bool(info.io_calls), reads_stdin=info.reads_stdin,
-            io_calls=tuple(dict.fromkeys(info.io_calls)), ast=body,
+            io_calls=tuple(dict.fromkeys(info.io_calls)),
+            external_calls=tuple(dict.fromkeys(info.external)), ast=body,
         )
 
     # -- shapes ---------------------------------------------------------------------------
@@ -714,6 +756,7 @@ class _Scanner:
                     info.features.add("libc")
                 else:
                     info.blockers.append(Blocker("external-call", f"calls `{callee}`"))
+                    info.external.append(callee)
             elif kind in ("GotoStmt", "LabelStmt", "IndirectGotoStmt"):
                 info.blockers.append(Blocker("goto", "goto and labels have no Blood equivalent"))
             elif kind in ("GCCAsmStmt", "MSAsmStmt", "AsmStmt"):
@@ -739,6 +782,92 @@ class _Scanner:
 
         walk(body, None)
         return info
+
+    # -- other files ----------------------------------------------------------------------
+    def _import_linked(self, funcs: list[CFunction]) -> list[CFunction]:
+        """Resolve calls to the non-static functions of the linked files.
+
+        A callee comes with every function of its own file that it reaches, and each keeps
+        its own `file`, so the oracle checks it with that file compiled in. The import is
+        refused when one of them is blocked, uses its file's globals, or would clash with a
+        name, a struct or a table of this file.
+        """
+        if not self.linked:
+            return funcs
+        index: dict[str, ScanReport] = {}
+        for rep in self.linked:
+            for f in rep.functions:
+                if not f.internal:
+                    index.setdefault(f.name, rep)
+        local = {f.name for f in funcs}
+        here = {s.name: s for s in self.env.structs()}
+        imported: dict[str, CFunction] = {}
+        verdicts: dict[str, Blocker | None] = {}
+
+        def reach(rep: ScanReport, name: str) -> list[str]:
+            out: list[str] = []
+            todo = [name]
+            while todo:
+                c = todo.pop()
+                if c not in out:
+                    out.append(c)
+                    todo += [d for d in rep.graph.callees(c) if d not in out]
+            return out
+
+        def refusal(rep: ScanReport, name: str, f: CFunction) -> Blocker | None:
+            where = Path(rep.path).name
+            if not f.portable:
+                return Blocker("calls-blocked", f"calls `{name}` in {where}, which is blocked: "
+                               + ", ".join(sorted({b.code for b in f.blockers})))
+            if f.needs_globals:
+                return Blocker("cross-file", f"`{f.name}` in {where} uses that file's globals")
+            prior = imported.get(f.name)
+            if f.name in local or (prior is not None and prior.file != f.file):
+                return Blocker("cross-file", f"`{f.name}` in {where} has the same name as a "
+                               "function here")
+            for t in f.tables:
+                if t in self.tables and self.tables[t] != rep.tables[t]:
+                    return Blocker("cross-file", f"table `{t}` in {where} differs from the "
+                                   "one here")
+            for st in rep.structs:
+                words = {st.name, st.c_spelling.split()[-1]}
+                if any(re.search(rf"\b{re.escape(w)}\b", f.source) for w in words) and (
+                        here.get(st.name) != st):
+                    return Blocker("cross-file", f"struct `{st.c_spelling}` in {where} is not "
+                                   "the same here")
+            return None
+
+        def resolve(name: str) -> Blocker | None:
+            if name not in verdicts:
+                rep = index[name]
+                closure = [rep.function(c) for c in reach(rep, name)]
+                why = next((b for f in closure if (b := refusal(rep, name, f))), None)
+                verdicts[name] = why
+                if why is None:
+                    for f in closure:
+                        imported.setdefault(f.name, f)
+                        for t in f.tables:
+                            self.tables.setdefault(t, rep.tables[t])
+            return verdicts[name]
+
+        out: list[CFunction] = []
+        for f in funcs:
+            linked = [c for c in f.external_calls if c in index]
+            if not linked:
+                out.append(f)
+                continue
+            blockers = list(f.blockers)
+            calls = list(f.calls)
+            for c in linked:
+                blockers.remove(Blocker("external-call", f"calls `{c}`"))
+                why = resolve(c)
+                if why is None:
+                    calls.append(c)
+                else:
+                    blockers.append(why)
+            out.append(dc.replace(f, blockers=tuple(_dedupe(blockers)),
+                                  calls=tuple(dict.fromkeys(calls))))
+        return out + list(imported.values())
 
     # -- propagation ----------------------------------------------------------------------
     def _propagate(self, funcs: list[CFunction]) -> list[CFunction]:

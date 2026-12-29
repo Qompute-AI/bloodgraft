@@ -196,6 +196,8 @@ class CFunction:
     needs_io: bool = False
     reads_stdin: bool = False
     io_calls: tuple[str, ...] = ()
+    # Functions called here that this file does not define (and libc does not provide).
+    external_calls: tuple[str, ...] = ()
     ast: dict[str, Any] | None = dc.field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -287,3 +289,4 @@ class CFunction:
             "needs_io": self.needs_io,
             "io_calls": list(self.io_calls),
         }
+

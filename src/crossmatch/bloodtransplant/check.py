@@ -117,7 +117,10 @@ def check_function(
     source: Path | str,
     candidate: Candidate,
     config: CheckConfig | None = None,
+    links: Sequence[Path | str] = (),
 ) -> Verdict:
+    """`links` are the other C files of the program. A function imported from one of them
+    is run with its own file included and the rest, `source` among them, linked."""
     cfg = config or CheckConfig()
     if not fn.portable:
         return Verdict(fn.name, ERROR, reason="function is blocked: "
@@ -132,7 +135,12 @@ def check_function(
                            domains=cfg.domains.get(fn.name, {}),
                            global_inits=fn.global_inits or {})
     try:
-        oracle = Oracle(fn, Path(source), cfg.include_dirs, cfg.defines, cfg.timeout, cfg.sandbox)
+        files = list(dict.fromkeys(Path(p).resolve() for p in (source, *links)))
+        own = Path(fn.file).resolve() if fn.file else files[0]
+        if own not in files:
+            own = files[0]
+        oracle = Oracle(fn, own, cfg.include_dirs, cfg.defines, cfg.timeout, cfg.sandbox,
+                        links=[p for p in files if p != own])
         results = oracle.run(cases)
     except OracleError as exc:
         return Verdict(fn.name, ERROR, reason=str(exc), n_inputs=len(cases), seed=cfg.seed)

@@ -36,7 +36,8 @@ C source ──► BloodTyping ──► Port package ──► BloodGraft ─�
   `fputc`, `putc`, `fwrite` and `fflush` on stdout or stderr, and `getchar`, `getc` and `fgetc`
   on stdin, make the function `needs { CIo }`. Other streams are `file-io`. Each of these is
   a blocker with a code and a detail: `static` locals, external calls other than the libc
-  memory, string and exact libm functions, calls through pointers, `goto`, inline assembly, pointer returns.
+  memory, string and exact libm functions and the functions of linked files, calls through
+  pointers, `goto`, inline assembly, pointer returns.
 * Blockers propagate: a function that calls a blocked function is `calls-blocked`. So do
   the needs for `Globals` and `CIo`, because Blood checks `needs` across calls.
 * The **behavior graph** holds in-unit call edges. Tarjan's algorithm gives strongly connected
@@ -158,7 +159,7 @@ rejection. See the README for formats. `meta` carries the evidence.
   routes `NULL` calls to C.
 * Agreement on samples is not equivalence. Blood's model checker (`pkg/verify`) could prove
   small finite domains.
-* Single translation unit at a time; cross-file call graphs are not merged yet. A call to a
-  function in another file is a blocker, and on sentientNS it is the second-largest one.
+* Calls into other files are imported one level deep, and only when the callee does not use
+  its own file's globals ([ADR 0006](adr/0006-cross-file-calls.md)).
 * libm functions other than the exact IEEE ones (`sin`, `exp`, `pow`) are blocked, because
   their last bit differs between libraries.

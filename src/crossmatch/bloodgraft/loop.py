@@ -370,7 +370,8 @@ class Judge:
                                self.config.defines)
             if bad:
                 return Judgement(False, "layout", "Blood struct layout differs from C:\n" + bad)
-        verdict = check_function(fn, self.source, DylibCandidate(built.library, fn), self.config)
+        verdict = check_function(fn, self.source, DylibCandidate(built.library, fn), self.config,
+                                 links=getattr(self.report, "links", ()))
         if verdict.ok:
             return Judgement(True, "check", verdict.reason, verdict)
         return Judgement(False, "check", _verdict_feedback(verdict), verdict)

@@ -152,7 +152,9 @@ def plan_transplant(
     kept: dict[str, str] = {}
     for fn in report.functions:
         status = package.manifest["functions"].get(fn.name, {}).get("status", "missing")
-        if only is not None and fn.name not in only:
+        if fn.file and Path(fn.file).resolve() != src_path.resolve():
+            kept[fn.name] = f"defined in {Path(fn.file).name}"
+        elif only is not None and fn.name not in only:
             kept[fn.name] = "not selected"
         elif status != "verified":
             kept[fn.name] = f"status {status}"

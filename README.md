@@ -57,6 +57,7 @@ written out as a language-aware corpus for small models.
 | enums | the integer type C gives them (`u32` with no negative value, else `i32`), constants inlined |
 | `memset`, `memcpy`, `memmove`, `memcmp`, `strlen`, `strcmp`, `strncmp`, `sizeof` | loops and helpers with the C results |
 | `fabs`, `sqrt`, `floor`, `ceil`, `trunc`, `isfinite`, `isnan`, `isinf` (`f` variants too) | Blood's exact IEEE operations |
+| calls into another file of the program (`--link FILE`) | the callee is imported and checked against its own file |
 | `if (p == NULL) return ERR;` | dropped: ports never see NULL; the proxy sends NULL calls to C |
 
 Each shape's C ABI was checked against Blood's own `--emit-header` output, and the struct
@@ -66,12 +67,13 @@ bit-fields, `static` locals, `goto`, allocation and file I/O. `sin`, `pow` and o
 functions whose results differ between libraries are not ported.
 
 ### On a real code base
-Of the 1917 C functions in sentientNS, 353 are portable. Of the
-241 portable functions in 14 kernel files (`scw.c`, `atomic_frame.c`, `quaternion_kernel.c`
-and others), 189 are drafted by rule and verified against C. 45 are not drafted yet (pointer
-arguments that are not parameters, local pointers, `__int128`, compound literals). 7 compile
-but are left unverified because their inputs gave too little evidence; none disagreed with C.
-The largest remaining gains are calls into other files, pointer parameters, global state and
+Of the 1917 C functions in sentientNS, 353 are portable file by file, and 371 when each file
+is linked with the files that define its callees ([ADR 0006](docs/adr/0006-cross-file-calls.md)).
+Of the 259 portable functions in 14 kernel files (`scw.c`, `atomic_frame.c`,
+`quaternion_kernel.c` and others), 200 are drafted by rule and verified against C. 50 are not
+drafted yet (pointer arguments that are not parameters, local pointers, `__int128`, compound
+literals). 9 compile but are left unverified because their inputs gave too little evidence;
+none disagreed with C. The largest remaining gains are pointer parameters, global state and
 pointer returns.
 
 ## What a run looks like
@@ -178,7 +180,8 @@ The rules are in [`docs/design.md`](docs/design.md) and the decisions in [`docs/
 | `crossmatch transplant FILE.c PORT/ OUT/` | Proxies, header and plan for routing callers to Blood |
 | `crossmatch doctor` | clang, sanitizers, sandbox, Blood |
 
-Every command takes `--json`. Check options: `--seed`, `--inputs`, `--timeout`, `--ulps`,
+Every command takes `--json`. Commands that take `FILE.c` also take `--link OTHER.c` (repeat
+it) for the other files of the program whose functions `FILE.c` calls. Check options: `--seed`, `--inputs`, `--timeout`, `--ulps`,
 `--domain FN.PARAM=LO:HI`, `--only FN`.
 
 ## Models
@@ -224,7 +227,7 @@ The project was built test-first. Behavior is specified in Gherkin under
 (Hypothesis).
 
 ```sh
-make test        # 244 tests; the @blood scenarios compile and run real Blood
+make test        # 256 tests; the @blood scenarios compile and run real Blood
 make test-fast   # without the Blood toolchain
 ```
 

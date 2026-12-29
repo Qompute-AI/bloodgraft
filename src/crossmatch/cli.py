@@ -64,7 +64,8 @@ def _shapes(args: argparse.Namespace) -> dict[str, str]:
 
 
 def _scan(args: argparse.Namespace):
-    return scan_file(args.source, [Path(d) for d in args.include], args.define, _shapes(args))
+    return scan_file(args.source, [Path(d) for d in args.include], args.define, _shapes(args),
+                     link=args.link)
 
 
 def _config(args: argparse.Namespace) -> CheckConfig:
@@ -116,9 +117,12 @@ def cmd_scan(args: argparse.Namespace) -> int:
         why = "" if f.portable else "  " + "; ".join(
             f"{b.code}: {b.detail}" if b.detail else b.code for b in f.blockers)
         sig = f.blood_signature or f.c_signature
-        lines.append(f"{mark}  {f.name:<20} {sig}{why}")
+        origin = f"  (from {Path(f.file).name})" if rep.imported(f) else ""
+        lines.append(f"{mark}  {f.name:<20} {sig}{why}{origin}")
     s = rep.to_dict()["summary"]
     lines.append(f"\n{s['portable']} of {s['functions']} functions can be ported.")
+    if s["imported"]:
+        lines.append(f"{s['imported']} functions are imported from linked files.")
     _out(args, rep.to_dict(), "\n".join(lines))
     return 0
 
@@ -233,7 +237,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         if args.only and name not in args.only:
             continue
         fn = rep.function(name)
-        v = check_function(fn, rep.path, DylibCandidate(built.library, fn), cfg)
+        v = check_function(fn, rep.path, DylibCandidate(built.library, fn), cfg,
+                           links=rep.links)
         results[name] = v.to_dict()
         if v.ok:
             pkg.set_status(name, "verified", verdict=v.to_dict())
@@ -322,6 +327,8 @@ def build_parser() -> argparse.ArgumentParser:
         if source:
             sp.add_argument("--shape", action="append", default=[], metavar="FN.PARAM=SPEC",
                             help="pointer shape override: len:NAME, fixed:N, cstring or single")
+            sp.add_argument("--link", action="append", default=[], type=Path, metavar="FILE",
+                            help="another C file of the program; calls into it are imported")
 
     def checking(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--seed", type=int, default=0)
