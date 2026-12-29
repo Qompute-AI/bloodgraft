@@ -16,6 +16,9 @@ Feature: Side effects in expressions and locals of file-only types
       | reverse     |
       | widest      |
       | count_modes |
+      | split_sum   |
+      | fill3_sum   |
+      | bool_count  |
 
   Scenario: Two references to an incremented variable are left to a model
     Then the rules leave "twice" because "uses again"
@@ -25,3 +28,4 @@ Feature: Side effects in expressions and locals of file-only types
     Given I prime a port package
     When I graft every function by rule and verify against C
     Then "run_lengths", "reverse", "widest" and "count_modes" are verified
+    And "split_sum", "fill3_sum", "bool_count" and "split" are verified

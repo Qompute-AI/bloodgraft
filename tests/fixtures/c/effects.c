@@ -46,6 +46,36 @@ int widest(const int *lo, const int *hi, size_t n) {
     return best.hi - best.lo;
 }
 
+/* out-parameters fed with the address of a local and of an array element */
+static void split(int v, int *hi, int *lo) {
+    *hi = v / 16;
+    *lo = v % 16;
+}
+int split_sum(int v) {
+    int h, l;
+    int parts[2];
+    split(v, &h, &l);
+    split(v + 1, &parts[0], &parts[1]);
+    return h * 100 + l + parts[0] * 10 + parts[1];
+}
+
+/* a local array passed to a callee that writes it */
+static void fill3(int out[3], int v) {
+    for (int i = 0; i < 3; i++) out[i] = v + i;
+}
+int fill3_sum(int v) {
+    int a[3];
+    fill3(a, v);
+    return a[0] + a[1] + a[2];
+}
+
+/* a C _Bool converted to an integer */
+int bool_count(int a, int b) {
+    _Bool x = a > b;
+    _Bool y = a == b;
+    return (int)x + (int)y * 2;
+}
+
 /* an array of an enum */
 int count_modes(const uint8_t *v, size_t n) {
     mode_t2 seen[3] = {MODE_A, MODE_A, MODE_A};

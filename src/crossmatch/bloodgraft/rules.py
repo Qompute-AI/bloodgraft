@@ -216,6 +216,9 @@ class _Translator:
             lit = self._literal(inner)
             if ck == "IntegralCast" and lit is not None and self._fits(lit, target):
                 return f"{lit}{t}", t
+            if ikind == "bool":  # a C `_Bool` to an integer: Blood has no bool.to_i32()
+                one, zero = (f"1.0{t}", f"0.0{t}") if t.startswith("f") else (f"1{t}", f"0{t}")
+                return f"(if {itext} {{ {one} }} else {{ {zero} }})", t
             value = self.as_value(itext, ikind, ictype)
             src = ikind if ikind != "bool" else self.scalar(ictype)
             if src == t:
@@ -329,6 +332,10 @@ class _Statements(_Translator):
         self.local_arrays: dict[str, Any] = {}  # C local arrays (ArrayT), for memset/memcpy
         self.local_structs: dict[str, Any] = {}
         self._hoisted: set[int] = set()  # ++/-- nodes moved before or after their statement
+        # Statements a boxed argument needs before and after its statement (see `_box`).
+        self._side_pre: list[str] = []
+        self._side_post: list[str] = []
+        self._boxed: set[str] = set()
         self.loop_depth = 0
         self.in_for_with_inc = 0
         self.taken: set[str] = {blood_ident(p.name) for p in fn.params} | {"g"}
@@ -420,7 +427,9 @@ class _Statements(_Translator):
             return ["{", *self._indent(self.block(n.get("inner", []))), "}"]
         if kind == "DeclStmt":
             pre, post = self._hoist(n)
-            return pre + [ln for d in n.get("inner", []) for ln in self.decl(d)] + post
+            decls = self._with_side_effects(
+                lambda: [ln for d in n.get("inner", []) for ln in self.decl(d)], True)
+            return pre + decls + post
         if kind == "ReturnStmt":
             if not n.get("inner"):
                 return ["return"]
@@ -455,7 +464,7 @@ class _Statements(_Translator):
         if kind in ("SwitchStmt", "GotoStmt", "LabelStmt"):
             raise Unsupported(f"statement {kind}")
         pre, post = self._hoist(n)
-        return pre + self.expr_statement(n) + post
+        return pre + self._with_side_effects(lambda: self.expr_statement(n), True) + post
 
     def _has(self, n: dict[str, Any], kind: str) -> bool:
         if n.get("kind") == kind:
@@ -511,8 +520,17 @@ class _Statements(_Translator):
         out.append("}")
         return out
 
+    def _no_side_effects(self, f: Any) -> Any:
+        """Translate an expression that has nowhere to put statements (a condition, a
+        return value). A boxed argument there is refused, never dropped."""
+        before = (len(self._side_pre), len(self._side_post))
+        out = f()
+        if (len(self._side_pre), len(self._side_post)) != before:
+            raise Unsupported("a call that needs a temporary, inside a condition or return")
+        return out
+
     def condition(self, n: dict[str, Any]) -> str:
-        text, kind = self.expr(n)
+        text, kind = self._no_side_effects(lambda: self.expr(n))
         return self.as_bool(text, kind, node_ctype(n))
 
     def return_value(self, n: dict[str, Any]) -> str:
@@ -520,8 +538,8 @@ class _Statements(_Translator):
 
         e = n["inner"][0]
         if isinstance(self.fn.ret_vt, StructT):
-            return self.struct_value(e)
-        text, kind = self.expr(e)
+            return self._no_side_effects(lambda: self.struct_value(e))
+        text, kind = self._no_side_effects(lambda: self.expr(e))
         return self.as_value(text, kind, node_ctype(e), self.fn.ret_vt)
 
     # -- declarations -----------------------------------------------------------------------
@@ -762,6 +780,33 @@ class _Statements(_Translator):
             return "false", "bool"
         return super().unary(n)
 
+    def _box(self, target: dict[str, Any], shape: Any) -> str:
+        """`f(&x)` where `f` takes one element: pass a one-element array holding `x`, and,
+        when `f` writes it, copy the element back after the statement."""
+        place = self.place(target)
+        if place in self._boxed:
+            raise Unsupported(f"`&{place}` passed twice in one statement (aliasing)")
+        self._boxed.add(place)
+        t = self.scalar(node_ctype(target))
+        box = self._fresh("cm_box")
+        self._side_pre.append(f"let {box}: [{t}; 1] = [{place}]")
+        if shape.mutable:
+            self._side_post.append(f"{place} = {box}[0u64]")
+            return f"mut {box}"
+        return box
+
+    def _with_side_effects(self, lines_of: Any, allowed: bool) -> list[str]:
+        """Run a translation that may add statements before or after (boxed arguments)."""
+        saved = (self._side_pre, self._side_post, self._boxed)
+        self._side_pre, self._side_post, self._boxed = [], [], set()
+        try:
+            lines = lines_of()
+            if (self._side_pre or self._side_post) and not allowed:
+                raise Unsupported("a call that needs a temporary, inside a condition or return")
+            return self._side_pre + lines + self._side_post
+        finally:
+            self._side_pre, self._side_post, self._boxed = saved
+
     def _hoist(self, n: dict[str, Any]) -> tuple[list[str], list[str]]:
         """`out[o++] = v` is `out[o] = v` then `o = o + 1`, when `o` appears only once in
         the statement: C sequences the increment before the next statement, and with one
@@ -930,13 +975,18 @@ class _Statements(_Translator):
             return self.as_value(text, k, node_ctype(a))
         inner = _strip(a)
         if inner.get("kind") == "UnaryOperator" and inner.get("opcode") == "&":
-            place = self.place(inner["inner"][0])
+            target = inner["inner"][0]
+            if s.kind == "buffer" and s.fixed == 1 and node_ctype(target).blood is not None:
+                return self._box(target, s)
+            place = self.place(target)
             return f"mut {place}" if s.mutable else place
         if s.kind == "struct" and s.mode == "value":
             return self.struct_value(a)
         pname = self._param_name(inner)
         if pname is None and inner.get("kind") == "DeclRefExpr":
-            return self.place(inner)
+            # a local array or a global array, passed where C decays it to a pointer
+            place = self.place(inner)
+            return f"mut {place}" if s.mutable else place
         if pname is None:
             raise Unsupported("pointer argument that is not a parameter")
         own = self.shapes.get(pname)
