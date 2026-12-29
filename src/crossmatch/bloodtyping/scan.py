@@ -19,7 +19,7 @@ from typing import Any
 
 from ..model import Blocker, CFunction, CType, Param, parse_ctype
 from ..vtypes import VT, ArrayT, Field, Shape, StructT
-from .clang import dump_ast
+from .clang import dump_ast, eval_int_exprs
 from .graph import BehaviorGraph
 from .types import PointerT, TypeEnv, Unresolved
 
@@ -125,7 +125,9 @@ def scan_file(
     src = Path(path).resolve()
     data = src.read_bytes()
     root = dump_ast(src, include_dirs, defines)
-    return _Scanner(root, src, data, dict(shapes or {})).run()
+    scanner = _Scanner(root, src, data, dict(shapes or {}))
+    scanner.include_dirs, scanner.defines = include_dirs, defines
+    return scanner.run()
 
 
 def _same_file(a: str | None, b: Path) -> bool:
@@ -288,6 +290,9 @@ class _Scanner:
             if n.get("kind") == "FunctionDecl" and _same_file(n.get("_file"), src)
             and _has_body(n)
         }
+        self.include_dirs: Sequence[Path] = ()
+        self.defines: Sequence[str] = ()
+        self.extents: dict[str, int | None] = {}
         self.consts: dict[str, tuple[CType, int]] = {}
         self.tables: dict[str, tuple[ArrayT, list[Any]]] = {}
         self.globals: dict[str, GlobalVar] = {}
@@ -337,7 +342,40 @@ class _Scanner:
                                            n.get("storageClass") == "static")
 
     # -- main -----------------------------------------------------------------------------
+    def _declared_extents(self) -> None:
+        """`uint8_t out[8]` is a pointer to clang but a promise of 8 elements to the reader.
+        Evaluate every declared parameter size (numbers, macros, enums, `sizeof`)."""
+        exprs: list[str] = []
+        for n in self.top:
+            if (n.get("kind") == "FunctionDecl" and _same_file(n.get("_file"), self.src)
+                    and _has_body(n)):
+                for p in n["inner"]:
+                    if p.get("kind") == "ParmVarDecl":
+                        e = self._param_bracket(p)
+                        if e is not None and not e.isdigit():
+                            exprs.append(e)
+        self.extents = dict(eval_int_exprs(self.src, exprs, self.include_dirs, self.defines))
+
+    def _param_bracket(self, p: dict[str, Any]) -> str | None:
+        """The text inside the last `[...]` of a parameter's declarator, if it has one."""
+        begin, end = p.get("_begin"), p.get("_end")
+        if begin is None or end is None:
+            return None
+        text = self.data[begin:end].decode("utf-8", "replace")
+        m = re.search(r"\[\s*(?:static\s+)?([^\[\]]+?)\s*\]\s*$", text)
+        return m.group(1) if m else None
+
+    def declared_extent(self, p: dict[str, Any]) -> int | None:
+        e = self._param_bracket(p)
+        if e is None:
+            return None
+        if e.isdigit():
+            return int(e)
+        v = self.extents.get(e)
+        return v if v is not None and v > 0 else None
+
     def run(self) -> ScanReport:
+        self._declared_extents()
         funcs: list[CFunction] = []
         seen: set[str] = set()
         for n in self.top:
@@ -463,6 +501,9 @@ class _Scanner:
             if use.dynamic_index or use.arithmetic or use.literal_indices - {0}:
                 length = self._length_param(name, p, all_params)
                 if length is None:
+                    declared = self.declared_extent(p)
+                    if declared is not None:
+                        return Shape("buffer", t.pointee, mode, fixed=declared), None
                     return None, Blocker("pointer-length-unknown",
                                          f"param `{name}` indexes structs with no length; "
                                          f"pass --shape {fname}.{name}=len:PARAM")
@@ -480,6 +521,9 @@ class _Scanner:
         length = self._length_param(name, p, all_params)
         if length is not None:
             return Shape("buffer", elem, mode, length=length), None
+        declared = self.declared_extent(p)  # `uint8_t out[8]`
+        if declared is not None:
+            return Shape("buffer", elem, mode, fixed=declared), None
         if t.is_char and t.const:
             return Shape("cstring", elem, "in"), None
         return None, Blocker(

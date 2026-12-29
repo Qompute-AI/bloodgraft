@@ -48,6 +48,57 @@ def dump_ast(
     return root
 
 
+def _folded_value(node: dict[str, Any]) -> int | None:
+    """The value of the first `ConstantExpr` under `node`. clang wraps it in an implicit
+    cast when the expression's type is not `int` (as with `sizeof`)."""
+    for child in node.get("inner", []):
+        if child.get("kind") == "ConstantExpr" and "value" in child:
+            try:
+                return int(child["value"])
+            except ValueError:
+                return None
+        found = _folded_value(child)
+        if found is not None:
+            return found
+    return None
+
+
+def eval_int_exprs(
+    source: Path,
+    exprs: Sequence[str],
+    include_dirs: Sequence[Path] = (),
+    defines: Sequence[str] = (),
+) -> dict[str, int | None]:
+    """Evaluate integer constant expressions in the context of `source` (its macros, enums
+    and `sizeof`), without running anything: each becomes an enumerator in a probe file that
+    includes the source, and clang's AST holds the folded value."""
+    import tempfile
+
+    unique = list(dict.fromkeys(exprs))
+    if not unique:
+        return {}
+    lines = [f'#include "{source}"']
+    lines += [f"enum {{ CM_X{i} = ({e}) }};" for i, e in enumerate(unique)]
+    with tempfile.TemporaryDirectory(prefix="crossmatch-eval-") as tmp:
+        probe = Path(tmp) / "probe.c"
+        probe.write_text("\n".join(lines) + "\n")
+        try:
+            root = dump_ast(probe, include_dirs, defines)
+        except ClangError:
+            return dict.fromkeys(unique)
+    found: dict[str, int] = {}
+    for n in root.get("inner", []):
+        if n.get("kind") != "EnumDecl":
+            continue
+        for c in n.get("inner", []):
+            name = c.get("name", "")
+            if c.get("kind") == "EnumConstantDecl" and name.startswith("CM_X"):
+                value = _folded_value(c)
+                if value is not None:
+                    found[name] = value
+    return {e: found.get(f"CM_X{i}") for i, e in enumerate(unique)}
+
+
 class _Cursor:
     def __init__(self) -> None:
         self.file: str | None = None
