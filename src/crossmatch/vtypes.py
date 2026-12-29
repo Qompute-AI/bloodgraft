@@ -215,6 +215,29 @@ def _ctypes_fill(t: VT, obj: Any, value: Any) -> None:
                 _ctypes_fill(t.elem, obj[i], value[i])
 
 
+# -- C layout ------------------------------------------------------------------------------
+
+
+def c_layout(t: VT) -> tuple[int, int]:
+    """(size, alignment) in bytes under the LP64 C ABI, for `sizeof` in ported code."""
+    if isinstance(t, CType):
+        size = 1 if t.kind == "bool" else t.bits // 8
+        return size, size
+    if isinstance(t, ArrayT):
+        size, align = c_layout(t.elem)
+        return size * t.n, align
+    offset, align = 0, 1
+    for f in t.fields:
+        fs, fa = c_layout(f.type)
+        offset = -(-offset // fa) * fa + fs
+        align = max(align, fa)
+    return -(-offset // align) * align, align
+
+
+def c_sizeof(t: VT) -> int:
+    return c_layout(t)[0]
+
+
 # -- serialization -------------------------------------------------------------------------
 
 

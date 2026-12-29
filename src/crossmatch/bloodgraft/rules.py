@@ -44,6 +44,8 @@ class Draft:
         return self.body is not None
 
 
+from ..bloodtyping.scan import KNOWN_LIBC as _LIBC_NAMES  # noqa: E402
+
 _ARITH = {"+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"}
 _COMPARE = {"==", "!=", "<", "<=", ">", ">="}
 _PURE_CASTS = {"LValueToRValue", "NoOp", "FunctionToPointerDecay", "ArrayToPointerDecay"}
@@ -56,16 +58,15 @@ def draft_function(fn: CFunction, callees: Mapping[str, CFunction] | None = None
         return Draft(None, "blocked: " + ", ".join(b.code for b in fn.blockers))
     if fn.ast is None:
         return Draft(None, "no AST available")
-    first: Unsupported | None = None
     if fn.scalar_only:
         try:
             return Draft(_Translator(fn).function_body(), rule="expression")
-        except Unsupported as exc:
-            first = exc
+        except Unsupported:
+            pass  # the statement rules may still translate it
     try:
         return Draft(_Statements(fn, dict(callees or {})).function_body(), rule="statements")
     except Unsupported as exc:
-        return Draft(None, f"unsupported: {first or exc}")
+        return Draft(None, f"unsupported: {exc}")
 
 
 # An expression result: Blood text and its kind ("bool" or a Blood scalar type such as "i32").
@@ -296,6 +297,8 @@ class _Translator:
         ref = callee.get("referencedDecl", {})
         if callee.get("kind") != "DeclRefExpr" or ref.get("kind") != "FunctionDecl":
             raise Unsupported("indirect call")
+        if ref.get("name") in _LIBC_NAMES:
+            raise Unsupported(f"libc call `{ref['name']}` (the statement rules translate it)")
         args = []
         for a in n["inner"][1:]:
             at, ak = self.expr(a)
@@ -317,6 +320,8 @@ class _Statements(_Translator):
         self.globals = {f.name for f in fn.globals_t.fields} if fn.globals_t else set()
         self.tables = set(fn.tables)
         self.locals: dict[str, str] = {}  # C local or copied parameter -> Blood name
+        self.local_arrays: dict[str, Any] = {}  # C local arrays (ArrayT), for memset/memcpy
+        self.local_structs: dict[str, Any] = {}
         self.loop_depth = 0
         self.in_for_with_inc = 0
         self.taken: set[str] = {blood_ident(p.name) for p in fn.params} | {"g"}
@@ -524,6 +529,10 @@ class _Statements(_Translator):
         vt = self._local_type(qual, d.get("type"))
         name = self._fresh(d["name"])
         self.locals[d["name"]] = name
+        if isinstance(vt, ArrayT):
+            self.local_arrays[d["name"]] = vt
+        elif isinstance(vt, StructT):
+            self.local_structs[d["name"]] = vt
         init = d["inner"][0] if d.get("inner") else None
         bt = blood_type(vt)
         if init is None:
@@ -751,6 +760,8 @@ class _Statements(_Translator):
             return self.place(n), t.blood
         if kind == "CallExpr":
             return self.call(n)
+        if kind == "UnaryExprOrTypeTraitExpr":
+            return f"{_sizeof_node(self, n)}u64", "u64"
         return super().expr(n)
 
     # -- expression statements ----------------------------------------------------------------
@@ -834,6 +845,10 @@ class _Statements(_Translator):
         args = n["inner"][1:]
         if name in _IO_RULES:
             return _IO_RULES[name](self, args, statement)
+        if name in _LIBC_RULES:
+            return _LIBC_RULES[name](self, args, statement)
+        if name in _MATH_RULES:
+            return self.math_call(name, args)
         target = self.callees.get(name)
         if target is None:
             if name == self.fn.name:
@@ -868,6 +883,274 @@ class _Statements(_Translator):
                 own.kind in ("buffer", "cstring") and s.kind in ("buffer", "cstring")):
             raise Unsupported(f"argument `{pname}` has a different shape than the callee needs")
         return f"mut {blood_ident(pname)}" if s.mutable else blood_ident(pname)
+
+
+# -- libc memory, strings and math ---------------------------------------------------------------
+
+
+@dc.dataclass(frozen=True)
+class _Mem:
+    """What a pointer argument of memset/memcpy/strlen/... refers to."""
+
+    place: str  # Blood text: a slice, an array, or a struct
+    elem: Any  # vtypes value type of one element (the struct itself when `whole`)
+    count: int | None  # element count when known
+    whole: bool = False  # one struct object, not a run of elements
+
+
+def _bare(n: dict[str, Any]) -> dict[str, Any]:
+    """Strip every cast and parenthesis (a `void *` conversion is a BitCast)."""
+    while n.get("kind") in ("ImplicitCastExpr", "CStyleCastExpr", "ParenExpr") and n.get("inner"):
+        n = n["inner"][0]
+    return n
+
+
+def _mem_arg(tr: _Statements, a: dict[str, Any]) -> _Mem:
+    from ..vtypes import ArrayT, StructT
+
+    n = _bare(a)
+    kind = n.get("kind")
+    if kind == "UnaryOperator" and n.get("opcode") == "&":
+        inner = _bare(n["inner"][0])
+        t = inner.get("type", {})
+        try:
+            vt = tr._local_type(t.get("qualType", ""), t)
+        except Unsupported:
+            vt = None
+        if isinstance(vt, StructT):
+            return _Mem(tr.place(inner), vt, 1, True)
+        raise Unsupported("address of an object that is not a struct")
+    if kind == "DeclRefExpr":
+        ref = n.get("referencedDecl", {})
+        name = ref.get("name", "")
+        if ref.get("kind") == "ParmVarDecl":
+            s = tr.shapes.get(name)
+            if s is not None and s.kind in ("buffer", "cstring"):
+                return _Mem(blood_ident(name), s.vt, s.fixed)
+            if s is not None and s.kind == "struct" and s.mode != "value":
+                return _Mem(blood_ident(name), s.vt, 1, True)
+        if name in tr.local_arrays:
+            arr = tr.local_arrays[name]
+            return _Mem(tr.locals[name], arr.elem, arr.n)
+        if name in tr.local_structs:
+            return _Mem(tr.locals[name], tr.local_structs[name], 1, True)
+        if name in tr.globals or name in tr.tables:
+            t = n.get("type", {})
+            vt = tr._local_type(t.get("qualType", ""), t)
+            if isinstance(vt, ArrayT):
+                return _Mem(tr.place(n), vt.elem, vt.n)
+    if kind == "MemberExpr":
+        t = n.get("type", {})
+        vt = tr._local_type(t.get("qualType", ""), t)
+        if isinstance(vt, ArrayT):
+            return _Mem(tr.place(n), vt.elem, vt.n)
+    raise Unsupported("pointer argument that is not a buffer, array or struct")
+
+
+def _elem_size(mem: _Mem) -> int:
+    from ..vtypes import c_sizeof
+
+    return c_sizeof(mem.elem)
+
+
+def _sizeof_node(tr: _Statements, n: dict[str, Any]) -> int:
+    from ..vtypes import c_sizeof
+
+    if n.get("name") != "sizeof":
+        raise Unsupported(f"`{n.get('name')}` expression")
+    if n.get("argType"):
+        t = n["argType"]
+    elif n.get("inner"):
+        t = n["inner"][0].get("type", {})
+    else:
+        raise Unsupported("sizeof without an operand")
+    return c_sizeof(tr._local_type(t.get("qualType", ""), t))
+
+
+def _bytes_const(tr: _Statements, node: dict[str, Any]) -> int | None:
+    n = _bare(node)
+    kind = n.get("kind")
+    if kind in ("IntegerLiteral", "CharacterLiteral"):
+        return int(n["value"])
+    if kind == "UnaryExprOrTypeTraitExpr":
+        return _sizeof_node(tr, n)
+    if kind == "BinaryOperator" and n.get("opcode") == "*":
+        a, b = (_bytes_const(tr, c) for c in n["inner"])
+        return None if a is None or b is None else a * b
+    return None
+
+
+def _u64(tr: _Statements, node: dict[str, Any]) -> str:
+    text, kind = tr.expr(node)
+    value = tr.as_value(text, kind, node_ctype(node))
+    k = kind if kind != "bool" else tr.scalar(node_ctype(node))
+    return value if k == "u64" else f"({value}).to_u64()"
+
+
+def _elem_count(tr: _Statements, size: dict[str, Any], mem: _Mem) -> str:
+    """A Blood `u64` expression: how many elements `size` bytes cover."""
+    es = _elem_size(mem)
+    const = _bytes_const(tr, size)
+    if const is not None:
+        if const % es:
+            raise Unsupported("byte count is not a whole number of elements")
+        return f"{const // es}u64"
+    n = _bare(size)
+    if n.get("kind") == "BinaryOperator" and n.get("opcode") == "*":
+        for i in (0, 1):
+            if _bytes_const(tr, n["inner"][i]) == es:
+                return _u64(tr, n["inner"][1 - i])
+    if es == 1:
+        return _u64(tr, size)
+    raise Unsupported("byte count that is not (elements * sizeof element)")
+
+
+def _loop(tr: _Statements, count: str, body: str) -> str:
+    k = tr._fresh("k")
+    return (f"{{\n    let {k}: u64 = 0u64\n    while {k} < {count} {{\n        "
+            f"{body.replace('@', k)}\n        {k} = {k} + 1u64\n    }}\n}}")
+
+
+def _is_zero(n: dict[str, Any]) -> bool:
+    n = _bare(n)
+    return n.get("kind") == "IntegerLiteral" and int(n["value"]) == 0
+
+
+def _statement_only(statement: bool, name: str) -> None:
+    if not statement:
+        raise Unsupported(f"the result of {name} is used")
+
+
+def _libc_memset(tr: _Statements, args: list[dict[str, Any]], statement: bool) -> _E:
+    from ..vtypes import CType as VC
+    from .port import zero_value
+
+    _statement_only(statement, "memset")
+    mem = _mem_arg(tr, args[0])
+    count = _elem_count(tr, args[2], mem)
+    if mem.whole:
+        if not _is_zero(args[1]):
+            raise Unsupported("memset of a struct with a non-zero byte")
+        if mem.count == 1 and _bytes_const(tr, args[2]) != _elem_size(mem):
+            raise Unsupported("memset covers only part of a struct")
+        return f"{mem.place} = {zero_value(mem.elem)}", "()"
+    if isinstance(mem.elem, VC) and _elem_size(mem) == 1 and not _is_zero(args[1]):
+        text, k = tr.expr(args[1])
+        v = tr.as_value(text, k, node_ctype(args[1]))
+        kk = k if k != "bool" else tr.scalar(node_ctype(args[1]))
+        value = v if kk == mem.elem.blood else f"({v}).to_{mem.elem.blood}()"
+    elif _is_zero(args[1]):
+        value = zero_value(mem.elem)
+    else:
+        raise Unsupported("memset with a non-zero byte over multi-byte elements")
+    return _loop(tr, count, f"{mem.place}[@] = {value}"), "()"
+
+
+def _libc_memcpy(tr: _Statements, args: list[dict[str, Any]], statement: bool) -> _E:
+    from ..vtypes import blood_type
+
+    _statement_only(statement, "memcpy")
+    dst, src = _mem_arg(tr, args[0]), _mem_arg(tr, args[1])
+    if blood_type(dst.elem) != blood_type(src.elem) or dst.whole != src.whole:
+        raise Unsupported("memcpy between different types")
+    count = _elem_count(tr, args[2], dst)
+    if dst.whole:
+        if _bytes_const(tr, args[2]) != _elem_size(dst):
+            raise Unsupported("memcpy covers only part of a struct")
+        return f"{dst.place} = {src.place}", "()"
+    return _loop(tr, count, f"{dst.place}[@] = {src.place}[@]"), "()"
+
+
+def _byte_variant(mem: _Mem, name: str) -> str:
+    from ..vtypes import CType as VC
+
+    if not isinstance(mem.elem, VC) or mem.elem.kind != "int" or mem.elem.bits != 8:
+        raise Unsupported(f"{name} over elements that are not bytes")
+    return name if mem.elem.signed else f"{name}_u8"
+
+
+def _libc_memcmp(tr: _Statements, args: list[dict[str, Any]], statement: bool) -> _E:
+    a, b = _mem_arg(tr, args[0]), _mem_arg(tr, args[1])
+    fn = _byte_variant(a, "libc_memcmp")
+    if _byte_variant(b, "libc_memcmp") != fn:
+        raise Unsupported("memcmp between signed and unsigned bytes")
+    return f"{fn}({a.place}, {b.place}, {_elem_count(tr, args[2], a)})", "i32"
+
+
+def _libc_strlen(tr: _Statements, args: list[dict[str, Any]], statement: bool) -> _E:
+    s = _mem_arg(tr, args[0])
+    return f"{_byte_variant(s, 'libc_strlen')}({s.place})", "u64"
+
+
+def _libc_strcmp(tr: _Statements, args: list[dict[str, Any]], statement: bool) -> _E:
+    a, b = _mem_arg(tr, args[0]), _mem_arg(tr, args[1])
+    fn = _byte_variant(a, "libc_strcmp")
+    if _byte_variant(b, "libc_strcmp") != fn:
+        raise Unsupported("strcmp between signed and unsigned bytes")
+    return f"{fn}({a.place}, {b.place})", "i32"
+
+
+def _libc_strncmp(tr: _Statements, args: list[dict[str, Any]], statement: bool) -> _E:
+    a, b = _mem_arg(tr, args[0]), _mem_arg(tr, args[1])
+    fn = _byte_variant(a, "libc_strncmp")
+    if _byte_variant(b, "libc_strncmp") != fn:
+        raise Unsupported("strncmp between signed and unsigned bytes")
+    return f"{fn}({a.place}, {b.place}, {_u64(tr, args[2])})", "i32"
+
+
+_LIBC_RULES = {
+    "memset": _libc_memset, "memcpy": _libc_memcpy, "memmove": _libc_memcpy,
+    "memcmp": _libc_memcmp, "strlen": _libc_strlen, "strcmp": _libc_strcmp,
+    "strncmp": _libc_strncmp,
+}
+
+# C name -> (Blood function, operand and result width). These are exact IEEE operations.
+_MATH_RULES: dict[str, tuple[str, str]] = {
+    **{c: (f"std.f64.{b}", "f64") for c, b in
+       (("fabs", "abs"), ("sqrt", "sqrt"), ("floor", "floor"), ("ceil", "ceil"),
+        ("trunc", "trunc"))},
+    **{c: (f"std.f32.{b}", "f32") for c, b in
+       (("fabsf", "abs"), ("sqrtf", "sqrt"), ("floorf", "floor"), ("ceilf", "ceil"),
+        ("truncf", "trunc"))},
+    "__inline_isfinitef": ("std.f32.is_finite", "bool32"),
+    "__inline_isfinited": ("std.f64.is_finite", "bool64"),
+    "__inline_isnanf": ("std.f32.is_nan", "bool32"),
+    "__inline_isnand": ("std.f64.is_nan", "bool64"),
+    "__inline_isinff": ("std.f32.is_infinite", "bool32"),
+    "__inline_isinfd": ("std.f64.is_infinite", "bool64"),
+    # `isfinite(float)` expands to the long double variant plus a widening cast. A widened
+    # float or double classifies the same, so the width comes from the original operand.
+    "__inline_isfinitel": ("is_finite", "boolL"),
+    "__inline_isnanl": ("is_nan", "boolL"),
+    "__inline_isinfl": ("is_infinite", "boolL"),
+}
+
+
+def _math_call(self: _Statements, name: str, args: list[dict[str, Any]]) -> _E:
+    fn, kind = _MATH_RULES[name]
+    if kind == "boolL":
+        operand = args[0]
+        while (operand.get("kind") in ("ImplicitCastExpr", "CStyleCastExpr", "ParenExpr")
+               and operand.get("castKind", "FloatingCast") == "FloatingCast"
+               and operand["inner"][0].get("type", {}).get("qualType") in ("float", "double")):
+            operand = operand["inner"][0]
+        if operand is args[0]:
+            raise Unsupported("a genuine long double operand")
+        text, k = self.expr(operand)
+        if k not in ("f32", "f64"):
+            raise Unsupported(f"{name} of a {k}")
+        return f"(if std.{k}.{fn}({text}) {{ 1i32 }} else {{ 0i32 }})", "i32"
+    text, k = self.expr(args[0])
+    value = self.as_value(text, k, node_ctype(args[0]))
+    want = "f32" if kind.endswith("32") else "f64"
+    if (k if k != "bool" else "") != want:
+        value = f"({value}).to_{want}()"
+    if kind.startswith("bool"):  # C's isfinite and friends return int
+        return f"(if {fn}({value}) {{ 1i32 }} else {{ 0i32 }})", "i32"
+    return f"{fn}({value})", kind
+
+
+_Statements.math_call = _math_call  # type: ignore[attr-defined]
 
 
 # -- stdio -------------------------------------------------------------------------------------

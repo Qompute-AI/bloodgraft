@@ -47,6 +47,16 @@ IO_FUNCTIONS: dict[str, tuple[int | None, bool]] = {
     "fwrite": (3, False), "fflush": (0, False),
     "getchar": (None, True), "getc": (0, True), "fgetc": (0, True),
 }
+# libc functions the rules translate: memory and strings (to loops and helpers), and the
+# libm functions whose results are exact IEEE operations, so Blood gives the same bits.
+LIBC_MEMORY = {"memset", "memcpy", "memmove", "memcmp", "strlen", "strcmp", "strncmp"}
+LIBC_MATH = {
+    "fabs", "fabsf", "sqrt", "sqrtf", "floor", "floorf", "ceil", "ceilf", "trunc", "truncf",
+    "__inline_isfinitef", "__inline_isfinited", "__inline_isnanf", "__inline_isnand",
+    "__inline_isinff", "__inline_isinfd",
+    "__inline_isfinitel", "__inline_isnanl", "__inline_isinfl",
+}
+KNOWN_LIBC = LIBC_MEMORY | LIBC_MATH
 
 
 @dc.dataclass(frozen=True)
@@ -693,6 +703,8 @@ class _Scanner:
                                            "or stderr"))
                     info.io_calls.append(callee)
                     info.reads_stdin |= reads
+                elif callee in KNOWN_LIBC:
+                    info.features.add("libc")
                 else:
                     info.blockers.append(Blocker("external-call", f"calls `{callee}`"))
             elif kind in ("GotoStmt", "LabelStmt", "IndirectGotoStmt"):

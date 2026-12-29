@@ -210,6 +210,34 @@ def decode_observation(spec: FnSpec, case: Case, tokens: Sequence[str]) -> list[
     return out
 
 
+def initial_tokens(spec: FnSpec, case: Case) -> list[str]:
+    """The mutable parameters and globals as they are before the call, encoded like the
+    matching part of an observation."""
+    toks: list[str] = []
+    for p, v in zip(spec.params, case.args, strict=True):
+        if not p.shape.mutable:
+            continue
+        if p.shape.kind == "buffer":
+            for item in v:
+                toks += _encode_value(p.shape.vt, item)
+        else:
+            toks += _encode_value(p.shape.vt, v)
+    if spec.globals_t is not None:
+        toks += _encode_value(spec.globals_t, case.globals)
+    return toks
+
+
+def state_changed(spec: FnSpec, case: Case, obs: Sequence[Leaf]) -> bool:
+    """Did the call change any mutable parameter or global? A port that did nothing would
+    differ from C on such a case, so agreeing on it is evidence even if C's answers are
+    all the same (a function that resets a struct always leaves zeros)."""
+    start = len(leaves(spec.ret, "return")) if spec.ret is not None else 0
+    before = initial_tokens(spec, case)
+    after = [encode(lf.ctype, lf.value) for lf in obs[start:start + len(before)]
+             if lf.ctype is not None]
+    return after != before
+
+
 def first_difference(a: Sequence[Leaf], b: Sequence[Leaf], ulps: int = 0) -> int | None:
     """Index of the first leaf where `a` (C) and `b` (Blood) differ, or None."""
     for i, (x, y) in enumerate(zip(a, b, strict=True)):

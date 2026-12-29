@@ -1,0 +1,76 @@
+// Crossmatch libc helpers for ports. Generated into every port package; do not edit.
+//
+// Blood versions of the libc functions ported code calls, with the C results: `memcmp`,
+// `strcmp` and `strncmp` return the difference of the first differing bytes, compared as
+// unsigned bytes. The `_u8` variants take `[u8]`, the others `[i8]` (C `char`).
+namespace port
+
+pub fn libc_memcmp_u8(a: [u8], b: [u8], n: u64) -> i32 {
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] { return a[i].to_i32() - b[i].to_i32() }
+        i = i + 1u64
+    }
+    0i32
+}
+
+pub fn libc_memcmp(a: [i8], b: [i8], n: u64) -> i32 {
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] { return a[i].to_u8().to_i32() - b[i].to_u8().to_i32() }
+        i = i + 1u64
+    }
+    0i32
+}
+
+pub fn libc_strlen_u8(s: [u8]) -> u64 {
+    let n: u64 = 0u64
+    while s[n] != 0u8 { n = n + 1u64 }
+    n
+}
+
+pub fn libc_strlen(s: [i8]) -> u64 {
+    let n: u64 = 0u64
+    while s[n] != 0i8 { n = n + 1u64 }
+    n
+}
+
+pub fn libc_strncmp_u8(a: [u8], b: [u8], n: u64) -> i32 {
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] { return a[i].to_i32() - b[i].to_i32() }
+        if a[i] == 0u8 { return 0i32 }
+        i = i + 1u64
+    }
+    0i32
+}
+
+pub fn libc_strncmp(a: [i8], b: [i8], n: u64) -> i32 {
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] { return a[i].to_u8().to_i32() - b[i].to_u8().to_i32() }
+        if a[i] == 0i8 { return 0i32 }
+        i = i + 1u64
+    }
+    0i32
+}
+
+pub fn libc_strcmp_u8(a: [u8], b: [u8]) -> i32 {
+    let i: u64 = 0u64
+    while true {
+        if a[i] != b[i] { return a[i].to_i32() - b[i].to_i32() }
+        if a[i] == 0u8 { return 0i32 }
+        i = i + 1u64
+    }
+    0i32
+}
+
+pub fn libc_strcmp(a: [i8], b: [i8]) -> i32 {
+    let i: u64 = 0u64
+    while true {
+        if a[i] != b[i] { return a[i].to_u8().to_i32() - b[i].to_u8().to_i32() }
+        if a[i] == 0i8 { return 0i32 }
+        i = i + 1u64
+    }
+    0i32
+}

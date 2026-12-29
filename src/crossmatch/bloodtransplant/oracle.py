@@ -63,22 +63,22 @@ class OracleResult:
 
 def _parse_expr(t: CType) -> str:
     if t.kind == "bool":
-        return "cm_b(&c)"
+        return "cm_b(&cm_c)"
     if t.kind == "float":
-        return "cm_f(&c)" if t.bits == 32 else "cm_d(&c)"
-    return "cm_i(&c)" if t.signed else "cm_u(&c)"
+        return "cm_f(&cm_c)" if t.bits == 32 else "cm_d(&cm_c)"
+    return "cm_i(&cm_c)" if t.signed else "cm_u(&cm_c)"
 
 
 def _print_stmt(t: CType, expr: str) -> str:
     if t.kind == "bool":
-        return f'fprintf(rp, " %d", (int)({expr}));'
+        return f'fprintf(cm_rp, " %d", (int)({expr}));'
     if t.kind == "float":
         if t.bits == 32:
-            return f'fprintf(rp, " %08x", cm_bits32({expr}));'
-        return f'fprintf(rp, " %016llx", (unsigned long long)cm_bits64({expr}));'
+            return f'fprintf(cm_rp, " %08x", cm_bits32({expr}));'
+        return f'fprintf(cm_rp, " %016llx", (unsigned long long)cm_bits64({expr}));'
     if t.signed:
-        return f'fprintf(rp, " %lld", (long long)({expr}));'
-    return f'fprintf(rp, " %llu", (unsigned long long)({expr}));'
+        return f'fprintf(cm_rp, " %lld", (long long)({expr}));'
+    return f'fprintf(cm_rp, " %llu", (unsigned long long)({expr}));'
 
 
 def _assign_leaves(t: VT, expr: str) -> list[str]:
@@ -107,7 +107,7 @@ def harness_source(fn: CFunction, source: Path, spec: FnSpec | None = None) -> s
     frees: list[str] = []
     args: list[str] = []
     for i, (p, ps) in enumerate(zip(fn.params, spec.params, strict=True)):
-        s, a = ps.shape, f"a{i}"
+        s, a = ps.shape, f"cm_a{i}"
         if s.kind == "scalar":
             parse.append(f"{s.vt.c_name} {a} = ({s.vt.c_name}){_parse_expr(s.vt)};")
             args.append(a)
@@ -120,24 +120,24 @@ def harness_source(fn: CFunction, source: Path, spec: FnSpec | None = None) -> s
                 after += _print_leaves(st, a)
         elif s.kind == "buffer":
             elem = _pointee_text(p.ctype.text)
-            parse.append(f"size_t n{i} = (size_t)cm_u(&c);")
+            parse.append(f"size_t cm_n{i} = (size_t)cm_u(&cm_c);")
             # One poisoned guard element past the end: ASan allocates at least one byte for
             # malloc(0), so without it a read of element 0 of an empty buffer goes unseen.
-            parse.append(f"{elem} *{a} = malloc((n{i} + 1) * sizeof *{a}); "
-                         f"ASAN_POISON_MEMORY_REGION({a} + n{i}, sizeof *{a});")
-            body = _assign_leaves(s.vt, f"{a}[k]")
-            parse.append(f"for (size_t k = 0; k < n{i}; k++) {{ {' '.join(body)} }}")
+            parse.append(f"{elem} *{a} = malloc((cm_n{i} + 1) * sizeof *{a}); "
+                         f"ASAN_POISON_MEMORY_REGION({a} + cm_n{i}, sizeof *{a});")
+            body = _assign_leaves(s.vt, f"{a}[cm_k]")
+            parse.append(f"for (size_t cm_k = 0; cm_k < cm_n{i}; cm_k++) {{ {' '.join(body)} }}")
             args.append(a)
             frees.append(f"free({a});")
             if s.mutable:
-                body = _print_leaves(s.vt, f"{a}[k]")
-                after.append(f"for (size_t k = 0; k < n{i}; k++) {{ {' '.join(body)} }}")
+                body = _print_leaves(s.vt, f"{a}[cm_k]")
+                after.append(f"for (size_t cm_k = 0; cm_k < cm_n{i}; cm_k++) {{ {' '.join(body)} }}")
         else:  # cstring
             elem = _pointee_text(p.ctype.text)
-            parse.append(f"size_t n{i}; uint8_t *raw{i} = cm_hex(&c, &n{i});")
-            parse.append(f"{elem} *{a} = malloc(n{i} + 2); "
-                         f"if (n{i}) memcpy({a}, raw{i}, n{i}); {a}[n{i}] = 0; free(raw{i}); "
-                         f"ASAN_POISON_MEMORY_REGION({a} + n{i} + 1, 1);")
+            parse.append(f"size_t cm_n{i}; uint8_t *cm_raw{i} = cm_hex(&cm_c, &cm_n{i});")
+            parse.append(f"{elem} *{a} = malloc(cm_n{i} + 2); "
+                         f"if (cm_n{i}) memcpy({a}, cm_raw{i}, cm_n{i}); {a}[cm_n{i}] = 0; free(cm_raw{i}); "
+                         f"ASAN_POISON_MEMORY_REGION({a} + cm_n{i} + 1, 1);")
             args.append(a)
             frees.append(f"free({a});")
     if spec.globals_t is not None:
@@ -148,34 +148,52 @@ def harness_source(fn: CFunction, source: Path, spec: FnSpec | None = None) -> s
                 parse += _assign_leaves(f.type, f.name)
             after += _print_leaves(f.type, f.name)
     if spec.needs_io:
-        parse.append("size_t in_n; uint8_t *in_b = cm_hex(&c, &in_n);")
-        frees.append("free(in_b);")
+        parse.append("size_t cm_in_n; uint8_t *cm_in_b = cm_hex(&cm_c, &cm_in_n);")
+        frees.append("free(cm_in_b);")
     call = f"{fn.name}({', '.join(args)})"
     if fn.ret_vt is None:
         invoke = f"{call};"
         ret_print: list[str] = []
     else:
         ret_c = fn.ret.text if isinstance(fn.ret_vt, StructT) else fn.ret_vt.c_name
-        invoke = f"{ret_c} r = {call};"
-        ret_print = _print_leaves(fn.ret_vt, "r")
+        invoke = f"{ret_c} cm_r = {call};"
+        ret_print = _print_leaves(fn.ret_vt, "cm_r")
     io_setup = ""
     if spec.needs_io:
         io_setup = """
-      int ip[2];
-      if (pipe(ip) == 0) {
-        if (in_n) (void)!write(ip[1], in_b, in_n);
-        close(ip[1]); dup2(ip[0], 0); close(ip[0]);
+      int cm_ip[2];
+      if (pipe(cm_ip) == 0) {
+        if (cm_in_n) (void)!write(cm_ip[1], cm_in_b, cm_in_n);
+        close(cm_ip[1]); dup2(cm_ip[0], 0); close(cm_ip[0]);
       }
-      char path[4096];
-      snprintf(path, sizeof path, "%s/o.%zu", work, idx);
-      int fo = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600); dup2(fo, 1); close(fo);
-      snprintf(path, sizeof path, "%s/e.%zu", work, idx);
-      int fe = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600); dup2(fe, 2); close(fe);"""
+      char cm_path[4096];
+      snprintf(cm_path, sizeof cm_path, "%s/o.%zu", cm_work, cm_idx);
+      int cm_fo = open(cm_path, O_WRONLY | O_CREAT | O_TRUNC, 0600); dup2(cm_fo, 1); close(cm_fo);
+      snprintf(cm_path, sizeof cm_path, "%s/e.%zu", cm_work, cm_idx);
+      int cm_fe = open(cm_path, O_WRONLY | O_CREAT | O_TRUNC, 0600); dup2(cm_fe, 2); close(cm_fe);"""
     nl = "\n      "
     return f"""/* generated by crossmatch: oracle harness for {fn.name} */
+#include <stddef.h>
+/* The sanitizer's strcmp and strncmp return -1 or 1. The C library that ships returns the
+   difference of the first differing bytes (as unsigned char). These do the same, and being
+   compiled here they are instrumented, so reading past a buffer is still caught. */
+int cm_strcmp(const char *a, const char *b) {{
+  const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
+  while (*x && *x == *y) {{ x++; y++; }}
+  return (int)*x - (int)*y;
+}}
+int cm_strncmp(const char *a, const char *b, size_t n) {{
+  const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
+  while (n && *x && *x == *y) {{ x++; y++; n--; }}
+  return n ? (int)*x - (int)*y : 0;
+}}
+#define strcmp cm_strcmp
+#define strncmp cm_strncmp
 #define main crossmatch_user_main
 #include "{source}"
 #undef main
+#undef strcmp
+#undef strncmp
 #include <fcntl.h>
 #include <poll.h>
 #include <sanitizer/asan_interface.h>
@@ -205,7 +223,7 @@ static uint32_t cm_bits32(float f) {{ uint32_t u; memcpy(&u, &f, 4); return u; }
 static uint64_t cm_bits64(double d) {{ uint64_t u; memcpy(&u, &d, 8); return u; }}
 static uint8_t *cm_hex(char **c, size_t *n) {{
   char *t = cm_next(c);
-  if (strcmp(t, "-") == 0) {{ *n = 0; return malloc(1); }}
+  if (t[0] == '-' && t[1] == 0) {{ *n = 0; return malloc(1); }}
   size_t len = strlen(t) / 2;
   uint8_t *b = malloc(len ? len : 1);
   for (size_t k = 0; k < len; k++) {{ unsigned v; sscanf(t + 2 * k, "%2x", &v); b[k] = (uint8_t)v; }}
@@ -213,65 +231,66 @@ static uint8_t *cm_hex(char **c, size_t *n) {{
   return b;
 }}
 
-int main(int argc, char **argv) {{
-  if (argc < 3) return 2;
-  const char *work = argv[2];
-  FILE *cf = fopen(argv[1], "r");
-  if (!cf) return 2;
-  size_t n_lines = 0, cap = 256;
-  char **lines = malloc(cap * sizeof *lines);
-  char *buf_line = NULL; size_t buf_cap = 0;
-  while (getline(&buf_line, &buf_cap, cf) > 0) {{
-    if (n_lines == cap) {{ cap *= 2; lines = realloc(lines, cap * sizeof *lines); }}
-    lines[n_lines++] = strdup(buf_line);
+int main(int cm_argc, char **cm_argv) {{
+  if (cm_argc < 3) return 2;
+  const char *cm_work = cm_argv[2];
+  FILE *cm_cf = fopen(cm_argv[1], "r");
+  if (!cm_cf) return 2;
+  size_t cm_nl = 0, cm_cap = 256;
+  char **cm_lines = malloc(cm_cap * sizeof *cm_lines);
+  char *cm_bl = NULL; size_t cm_bc = 0;
+  while (getline(&cm_bl, &cm_bc, cm_cf) > 0) {{
+    if (cm_nl == cm_cap) {{ cm_cap *= 2; cm_lines = realloc(cm_lines, cm_cap * sizeof *cm_lines); }}
+    cm_lines[cm_nl++] = strdup(cm_bl);
   }}
-  fclose(cf);
-  const char *t = getenv("CM_CASE_TIMEOUT_MS");
-  int timeout_ms = t ? atoi(t) : 2000;
-  int hangs = 0;
-  for (size_t idx = 0; idx < n_lines; idx++) {{
-    char *c = lines[idx];
+  fclose(cm_cf);
+  const char *cm_t = getenv("CM_CASE_TIMEOUT_MS");
+  int cm_to = cm_t ? atoi(cm_t) : 2000;
+  int cm_hangs = 0;
+  for (size_t cm_idx = 0; cm_idx < cm_nl; cm_idx++) {{
+    char *cm_c = cm_lines[cm_idx];
     {nl.join(parse)}
     fflush(stdout);
     fflush(stderr);
-    int fd[2];
-    if (pipe(fd) != 0) return 3;
-    pid_t pid = fork();
-    if (pid < 0) return 3;
-    if (pid == 0) {{
-      close(fd[0]);{io_setup}
+    int cm_fd[2];
+    if (pipe(cm_fd) != 0) return 3;
+    pid_t cm_pid = fork();
+    if (cm_pid < 0) return 3;
+    if (cm_pid == 0) {{
+      close(cm_fd[0]);{io_setup}
       {invoke}
       fflush(stdout);
       fflush(stderr);
-      FILE *rp = fdopen(fd[1], "w");
-      fputs("=", rp);
+      FILE *cm_rp = fdopen(cm_fd[1], "w");
+      fputs("=", cm_rp);
       {nl.join(ret_print + after)}
-      fclose(rp);
+      fclose(cm_rp);
       _exit(0);
     }}
-    close(fd[1]);
-    size_t have = 0, gcap = 4096; char *got = malloc(gcap); int hung = 0;
+    close(cm_fd[1]);
+    size_t cm_have = 0, cm_gcap = 4096; char *cm_got = malloc(cm_gcap); int cm_hung = 0;
     for (;;) {{
-      struct pollfd p = {{fd[0], POLLIN, 0}};
-      int rc = poll(&p, 1, timeout_ms);
-      if (rc == 0) {{ hung = 1; break; }}
-      if (rc < 0) continue;
-      if (have + 1024 > gcap) {{ gcap *= 2; got = realloc(got, gcap); }}
-      ssize_t k = read(fd[0], got + have, gcap - 1 - have);
-      if (k <= 0) break;
-      have += (size_t)k;
+      struct pollfd cm_p = {{cm_fd[0], POLLIN, 0}};
+      int cm_rc = poll(&cm_p, 1, cm_to);
+      if (cm_rc == 0) {{ cm_hung = 1; break; }}
+      if (cm_rc < 0) continue;
+      if (cm_have + 1024 > cm_gcap) {{ cm_gcap *= 2; cm_got = realloc(cm_got, cm_gcap); }}
+      ssize_t cm_k = read(cm_fd[0], cm_got + cm_have, cm_gcap - 1 - cm_have);
+      if (cm_k <= 0) break;
+      cm_have += (size_t)cm_k;
     }}
-    got[have] = 0;
-    close(fd[0]);
-    if (hung) kill(pid, SIGKILL);
-    int st = 0;
-    waitpid(pid, &st, 0);
-    if (hung) {{ hangs++; if (hangs >= 3 && timeout_ms > 250) timeout_ms = 250; }}
-    if (hung) printf("%zu hang %d\\n", idx, (int)pid);
-    else if (WIFEXITED(st) && WEXITSTATUS(st) == 0 && have > 0 && got[0] == '=')
-      printf("%zu ok %d %s\\n", idx, (int)pid, got + 1);
-    else printf("%zu fail %d\\n", idx, (int)pid);
+    cm_got[cm_have] = 0;
+    close(cm_fd[0]);
+    if (cm_hung) kill(cm_pid, SIGKILL);
+    int cm_st = 0;
+    waitpid(cm_pid, &cm_st, 0);
+    if (cm_hung) {{ cm_hangs++; if (cm_hangs >= 3 && cm_to > 250) cm_to = 250; }}
+    if (cm_hung) printf("%zu hang %d\\n", cm_idx, (int)cm_pid);
+    else if (WIFEXITED(cm_st) && WEXITSTATUS(cm_st) == 0 && cm_have > 0 && cm_got[0] == '=')
+      printf("%zu ok %d %s\\n", cm_idx, (int)cm_pid, cm_got + 1);
+    else printf("%zu fail %d\\n", cm_idx, (int)cm_pid);
     fflush(stdout);
+    free(cm_got);
     {nl.join(frees)}
   }}
   return 0;
@@ -415,8 +434,8 @@ class Oracle:
             san = work / "san"
             env = {
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                "ASAN_OPTIONS": f"detect_leaks=0:allocator_may_return_null=1:symbolize=0:abort_on_error=0:"
-                                f"log_path={san}",
+                "ASAN_OPTIONS": f"detect_leaks=0:allocator_may_return_null=1:symbolize=0:"
+                                f"abort_on_error=0:log_path={san}",
                 "UBSAN_OPTIONS": f"print_stacktrace=0:symbolize=0:abort_on_error=0:log_path={san}",
                 "CM_CASE_TIMEOUT_MS": str(int(self.timeout * 1000)),
             }

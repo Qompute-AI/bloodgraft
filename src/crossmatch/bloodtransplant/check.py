@@ -23,6 +23,7 @@ from .codec import (
     observation_key,
     render_case,
     render_leaf,
+    state_changed,
 )
 from .inputs import generate_cases
 from .oracle import Oracle, OracleError
@@ -177,9 +178,9 @@ def check_function(
         return Verdict(fn.name, DIFFERS, f"{len(bad)} of {len(usable)} usable inputs differ; "
                        f"port {kind} on {best.render()}", mismatches=len(bad),
                        counterexample=best, **base)
-    if len(distinct) < 2:
-        return Verdict(fn.name, UNPROVEN, "C gave the same answer on every usable input, "
-                       "so agreeing proves nothing", **base)
+    if len(distinct) < 2 and not any(state_changed(spec, c, r.observation) for c, r in usable):
+        return Verdict(fn.name, UNPROVEN, "C gave the same answer on every usable input and "
+                       "changed nothing, so agreeing proves nothing", **base)
     return Verdict(fn.name, MATCHED, f"agrees with C on {len(usable)} inputs", **base)
 
 

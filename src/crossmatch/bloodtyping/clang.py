@@ -32,7 +32,11 @@ def dump_ast(
     defines: Sequence[str] = (),
     extra_args: Sequence[str] = (),
 ) -> dict[str, Any]:
-    cmd = [clang_path(), "-Xclang", "-ast-dump=json", "-fsyntax-only", "-x", "c", "-w"]
+    # _FORTIFY_SOURCE=0: with it on, Darwin's headers turn memcpy and friends into
+    # `__builtin___memcpy_chk(..., __builtin_object_size(...))`, which says nothing more
+    # about what the function does.
+    cmd = [clang_path(), "-Xclang", "-ast-dump=json", "-fsyntax-only", "-x", "c", "-w",
+           "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0"]
     cmd += [f"-I{d}" for d in include_dirs]
     cmd += [f"-D{d}" for d in defines]
     cmd += list(extra_args)

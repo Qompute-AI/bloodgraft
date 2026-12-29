@@ -138,7 +138,7 @@ class PortPackage:
             "    }\n"
             "}\n"
         )
-        for runtime in ("crossmatch_io.c", "crossmatch_io.blood"):
+        for runtime in ("crossmatch_io.c", "crossmatch_io.blood", "crossmatch_libc.blood"):
             (root / runtime).write_text((RUNTIME / runtime).read_text())
         (root / "types.blood").write_text(render_types(report))
         manifest["char_signed"] = report.char_signed
