@@ -96,6 +96,23 @@ the case would count as a crash.
 pointer is `NULL`, a signed length is negative, or a mutable buffer overlaps another pointer
 argument. Blood traps on all three, and all three are defined, or at least possible, in C.
 
+**Declared extents.** A parameter written `T name[N]` with a constant `N` is a buffer of
+length N. A caller that passes `&local` for a one-element out-parameter gets the local boxed
+in a `[T; 1]` temporary and copied back after the call. A boxed call inside a condition or
+`return` is refused, because there is nowhere to copy back.
+
+**libc and libm.** `memset`, `memcpy`, `memmove`, `memcmp`, `strlen`, `strcmp` and `strncmp`
+become loops and helpers in `crossmatch_libc.blood`. The oracle compares their results with
+`cm_strcmp`/`cm_strncmp`, which keep the sign and magnitude of the shipped library, because
+ASan's interceptors return only -1, 0 or 1. `fabs`, `sqrt`, `floor`, `ceil` and `trunc` and
+their `f` variants are exact in IEEE 754, so Blood's versions give the same bits.
+`isfinite`, `isnan` and `isinf` are matched in both macOS's form (`__inline_isfinited` and
+friends) and glibc's (`__builtin_isfinite`, `__builtin_isinf_sign`). Other libm functions
+differ in the last bit between libraries and stay blocked.
+
+**Evidence.** A function with no inputs is checked by its one possible call. A function whose
+results are all equal still counts as checked when the calls changed its buffers or globals.
+
 ## Consequences
 
 The number of portable functions grows from pure scalar code to typical parsing, encoding and

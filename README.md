@@ -49,17 +49,30 @@ written out as a language-aware corpus for small models.
 | `const T *p` / `T *p` with a length parameter | `p: [T]` / `mut p: [T]` |
 | `const char *s` | `s: [i8]`, including its NUL |
 | `T *q` used as one value | `mut q: [T]` of length 1 |
+| `T p[N]` parameters, and `&local` passed to one of them | `[T]` of length N; a local is boxed and copied back |
 | structs by value, `const S *`, `S *`, and returned | `@repr(C)` structs: `s: S`, `mut s: S`, `-> S` |
 | mutable globals | fields of `mut g: Globals` |
 | `static const T table[N]` | `const TABLE: [T; N]` |
 | `printf`, `fprintf`, `puts`, `putchar`, `getchar`, ... on stdin, stdout, stderr | `needs { CIo }` |
 | enums | the integer type C gives them (`u32` with no negative value, else `i32`), constants inlined |
+| `memset`, `memcpy`, `memmove`, `memcmp`, `strlen`, `strcmp`, `strncmp`, `sizeof` | loops and helpers with the C results |
+| `fabs`, `sqrt`, `floor`, `ceil`, `trunc`, `isfinite`, `isnan`, `isinf` (`f` variants too) | Blood's exact IEEE operations |
 | `if (p == NULL) return ERR;` | dropped: ports never see NULL; the proxy sends NULL calls to C |
 
 Each shape's C ABI was checked against Blood's own `--emit-header` output, and the struct
 layouts are checked again after every build. [ADR 0005](docs/adr/0005-pointers-structs-globals-io.md)
 has the rules and what is still blocked: pointer returns, pointers inside structs, unions,
-bit-fields, `static` locals, `goto`, allocation and file I/O.
+bit-fields, `static` locals, `goto`, allocation and file I/O. `sin`, `pow` and other libm
+functions whose results differ between libraries are not ported.
+
+### On a real code base
+Of the 1917 C functions in sentientNS, 353 are portable. Of the
+241 portable functions in 14 kernel files (`scw.c`, `atomic_frame.c`, `quaternion_kernel.c`
+and others), 189 are drafted by rule and verified against C. 45 are not drafted yet (pointer
+arguments that are not parameters, local pointers, `__int128`, compound literals). 7 compile
+but are left unverified because their inputs gave too little evidence; none disagreed with C.
+The largest remaining gains are calls into other files, pointer parameters, global state and
+pointer returns.
 
 ## What a run looks like
 
@@ -211,7 +224,7 @@ The project was built test-first. Behavior is specified in Gherkin under
 (Hypothesis).
 
 ```sh
-make test        # 190 tests; the @blood scenarios compile and run real Blood
+make test        # 244 tests; the @blood scenarios compile and run real Blood
 make test-fast   # without the Blood toolchain
 ```
 
