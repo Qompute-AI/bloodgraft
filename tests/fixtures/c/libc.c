@@ -39,3 +39,8 @@ float abs_f(float x) { return fabsf(x); }
 double rounds(double x) { return floor(x) + ceil(x) + trunc(x) + fabs(x); }
 int is_fin(float x) { return isfinite(x); }
 int is_odd_float(double x) { return isnan(x) || isinf(x); }
+/* what glibc's math.h expands isfinite, isnan and isinf to */
+int fin_builtin(float x) { return __builtin_isfinite(x); }
+int nan_builtin(double x) { return __builtin_isnan(x); }
+int inf_sign(double x) { return __builtin_isinf_sign(x); }
+int inf_sign_f(float x) { return __builtin_isinf_sign(x * 2.0f); }

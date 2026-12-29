@@ -56,6 +56,7 @@ LIBC_MATH = {
     "__inline_isfinitef", "__inline_isfinited", "__inline_isnanf", "__inline_isnand",
     "__inline_isinff", "__inline_isinfd",
     "__inline_isfinitel", "__inline_isnanl", "__inline_isinfl",
+    "__builtin_isfinite", "__builtin_isnan", "__builtin_isinf", "__builtin_isinf_sign",
 }
 KNOWN_LIBC = LIBC_MEMORY | LIBC_MATH
 

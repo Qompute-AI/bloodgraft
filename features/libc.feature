@@ -26,6 +26,10 @@ Feature: libc memory, string and exact libm calls are ported
       | through_local |
       | hypot2        |
       | is_fin        |
+      | fin_builtin   |
+      | nan_builtin   |
+      | inf_sign      |
+      | inf_sign_f    |
 
   @blood
   Scenario: Every function is drafted by rule and verified against C

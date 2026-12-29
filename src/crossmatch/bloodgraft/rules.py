@@ -944,6 +944,8 @@ class _Statements(_Translator):
     # -- calls -------------------------------------------------------------------------------
     def call(self, n: dict[str, Any], statement: bool = False) -> _E:
         callee = _strip(n["inner"][0])
+        if callee.get("castKind") == "BuiltinFnToFnPtr":  # __builtin_isfinite and friends
+            callee = callee["inner"][0]
         ref = callee.get("referencedDecl", {})
         if callee.get("kind") != "DeclRefExpr" or ref.get("kind") != "FunctionDecl":
             raise Unsupported("indirect call")
@@ -1234,11 +1236,34 @@ _MATH_RULES: dict[str, tuple[str, str]] = {
     "__inline_isfinitel": ("is_finite", "boolL"),
     "__inline_isnanl": ("is_nan", "boolL"),
     "__inline_isinfl": ("is_infinite", "boolL"),
+    # glibc's math.h expands the macros to clang's type-generic builtins, whose operand
+    # keeps its own width. `isinf` becomes `__builtin_isinf_sign`, which returns -1, 0 or 1.
+    "__builtin_isfinite": ("is_finite", "boolG"),
+    "__builtin_isnan": ("is_nan", "boolG"),
+    "__builtin_isinf": ("is_infinite", "boolG"),
+    "__builtin_isinf_sign": ("is_infinite", "signG"),
 }
 
 
 def _math_call(self: _Statements, name: str, args: list[dict[str, Any]]) -> _E:
     fn, kind = _MATH_RULES[name]
+    if kind in ("boolG", "signG"):
+        text, k = self.expr(args[0])
+        if k not in ("f32", "f64"):
+            raise Unsupported(f"{name} of a {k}")
+        if kind == "boolG":
+            return f"(if std.{k}.{fn}({text}) {{ 1i32 }} else {{ 0i32 }})", "i32"
+
+        def effects(n: dict[str, Any]) -> bool:  # the operand is evaluated twice below
+            if n.get("kind") in ("CallExpr", "CompoundAssignOperator") or (
+                    n.get("kind") == "BinaryOperator" and n.get("opcode") == "=") or (
+                    n.get("kind") == "UnaryOperator" and n.get("opcode") in ("++", "--")):
+                return True
+            return any(effects(c) for c in n.get("inner", []))
+        if effects(args[0]):
+            raise Unsupported(f"{name} of an expression with side effects")
+        return (f"(if std.{k}.{fn}({text}) {{ if ({text}) < 0.0{k} "
+                f"{{ -1i32 }} else {{ 1i32 }} }} else {{ 0i32 }})"), "i32"
     if kind == "boolL":
         operand = args[0]
         while (operand.get("kind") in ("ImplicitCastExpr", "CStyleCastExpr", "ParenExpr")
