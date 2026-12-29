@@ -9,6 +9,7 @@ terminator, or an explicit `--shape` override; mutable globals become fields of 
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses as dc
 import hashlib
 import os
@@ -612,6 +613,11 @@ class _Scanner:
             kind = n.get("kind", "")
             if kind == "VarDecl":
                 local_ids.add(n["id"])
+                # Register a struct-typed local's type, so the port's types.blood defines it.
+                # A type with no Blood shape just stays unregistered; the rules then leave
+                # the function to a model, and the compiler judges whatever comes back.
+                with contextlib.suppress(Unresolved):
+                    self.env.resolve(n.get("type", {}).get("qualType", ""))
                 if n.get("storageClass") == "static":
                     info.blockers.append(Blocker(
                         "static-local", f"`static {n.get('name')}` keeps hidden state"))
@@ -767,7 +773,12 @@ def _annotate_enum_types(root: dict[str, Any], env: TypeEnv) -> None:
         if isinstance(t, dict):
             q = t.get("qualType", "")
             if q not in cache:
-                cache[q] = env.enum_underlying(q)
+                under = env.enum_underlying(q)
+                m = re.match(r"^(.*?)\s*(\[\d+\](?:\s*\[\d+\])*)$", q) if under is None else None
+                if m:  # an array of an enum: `scw_profile_t [2]` -> `unsigned int [2]`
+                    elem = env.enum_underlying(m.group(1))
+                    under = f"{elem} {m.group(2)}" if elem else None
+                cache[q] = under
             under = cache[q]
             if under is not None:
                 t["desugaredQualType"] = under

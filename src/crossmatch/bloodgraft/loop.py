@@ -172,7 +172,8 @@ class RuleDrafter:
     def propose(self, request: DraftRequest) -> str | None:
         if request.attempt != 1:
             return None
-        return draft_function(request.function, request.callee_functions).body
+        structs = tuple(request.report.structs) if request.report is not None else ()
+        return draft_function(request.function, request.callee_functions, structs).body
 
 
 class ScriptedDrafter:

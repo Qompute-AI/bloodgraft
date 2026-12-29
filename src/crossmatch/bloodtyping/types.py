@@ -10,6 +10,7 @@ from typing import Any
 
 from ..model import CType, parse_ctype
 from ..vtypes import VT, ArrayT, Field, StructT, leaf_count, pascal
+from .clang import _folded_value
 
 _QUAL = re.compile(r"\b(const|volatile|restrict|__restrict)\b")
 _ARRAY = re.compile(r"^(.*?)\s*\[(\d*)\]$")
@@ -90,10 +91,10 @@ class TypeEnv:
         for c in n.get("inner", []):
             if c.get("kind") != "EnumConstantDecl":
                 continue
-            v = nxt
-            for e in c.get("inner", []):
-                if e.get("kind") == "ConstantExpr" and "value" in e:
-                    v = int(e["value"])
+            # clang folds an explicit value into a ConstantExpr, wrapped in an implicit cast
+            # when the expression is not `int` (`1u << 2`), so look below the first level.
+            folded = _folded_value(c)
+            v = nxt if folded is None else folded
             self.enum_values[c["name"]] = v
             values.append(v)
             nxt = v + 1

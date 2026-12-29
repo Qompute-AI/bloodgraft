@@ -149,7 +149,18 @@ def check_function(
     distinct = {observation_key(r.observation) for _, r in usable}
     base["distinct_results"] = len(distinct)
 
-    if len(usable) < cfg.min_usable:
+    # A function that reads nothing (no parameters, no globals, no stdin) has exactly one
+    # possible call, so one agreeing result checks all of its behavior.
+    no_inputs = not spec.params and spec.globals_t is None and not spec.reads_stdin
+    if no_inputs and usable:
+        got = candidate.call_all([usable[0][0]])
+        if got and got[0].status == "ok":
+            obs = decode_observation(spec, usable[0][0], got[0].tokens)
+            i = first_difference(usable[0][1].observation, obs, cfg.float_ulps)
+            if i is None:
+                return Verdict(fn.name, MATCHED, "agrees with C on its only possible call "
+                               "(it reads no input)", **base)
+    if len(usable) < cfg.min_usable and not no_inputs:
         return Verdict(fn.name, UNPROVEN, f"only {len(usable)} usable inputs "
                        f"(need {cfg.min_usable})", **base)
 

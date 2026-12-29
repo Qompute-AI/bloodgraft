@@ -53,7 +53,10 @@ _COMPOUND = {"+=": "+", "-=": "-", "*=": "*", "/=": "/", "%=": "%", "&=": "&", "
              "^=": "^", "<<=": "<<", ">>=": ">>"}
 
 
-def draft_function(fn: CFunction, callees: Mapping[str, CFunction] | None = None) -> Draft:
+def draft_function(fn: CFunction, callees: Mapping[str, CFunction] | None = None,
+                   structs: tuple[Any, ...] = ()) -> Draft:
+    """Translate `fn` by rule. `structs` are the file's structs (`ScanReport.structs`),
+    for locals whose type appears in no signature."""
     if not fn.portable:
         return Draft(None, "blocked: " + ", ".join(b.code for b in fn.blockers))
     if fn.ast is None:
@@ -64,7 +67,8 @@ def draft_function(fn: CFunction, callees: Mapping[str, CFunction] | None = None
         except Unsupported:
             pass  # the statement rules may still translate it
     try:
-        return Draft(_Statements(fn, dict(callees or {})).function_body(), rule="statements")
+        return Draft(_Statements(fn, dict(callees or {}), tuple(structs)).function_body(),
+                     rule="statements")
     except Unsupported as exc:
         return Draft(None, f"unsupported: {exc}")
 
@@ -313,15 +317,18 @@ class _Translator:
 class _Statements(_Translator):
     """Statements, memory, globals and I/O (ADR 0005)."""
 
-    def __init__(self, fn: CFunction, callees: dict[str, CFunction]) -> None:
+    def __init__(self, fn: CFunction, callees: dict[str, CFunction],
+                 file_structs: tuple[Any, ...] = ()) -> None:
         super().__init__(fn)
         self.callees = callees
+        self.file_structs = file_structs
         self.shapes = {p.name: p.shape for p in fn.params}
         self.globals = {f.name for f in fn.globals_t.fields} if fn.globals_t else set()
         self.tables = set(fn.tables)
         self.locals: dict[str, str] = {}  # C local or copied parameter -> Blood name
         self.local_arrays: dict[str, Any] = {}  # C local arrays (ArrayT), for memset/memcpy
         self.local_structs: dict[str, Any] = {}
+        self._hoisted: set[int] = set()  # ++/-- nodes moved before or after their statement
         self.loop_depth = 0
         self.in_for_with_inc = 0
         self.taken: set[str] = {blood_ident(p.name) for p in fn.params} | {"g"}
@@ -412,7 +419,8 @@ class _Statements(_Translator):
         if kind == "CompoundStmt":
             return ["{", *self._indent(self.block(n.get("inner", []))), "}"]
         if kind == "DeclStmt":
-            return [ln for d in n.get("inner", []) for ln in self.decl(d)]
+            pre, post = self._hoist(n)
+            return pre + [ln for d in n.get("inner", []) for ln in self.decl(d)] + post
         if kind == "ReturnStmt":
             if not n.get("inner"):
                 return ["return"]
@@ -446,7 +454,8 @@ class _Statements(_Translator):
             return []
         if kind in ("SwitchStmt", "GotoStmt", "LabelStmt"):
             raise Unsupported(f"statement {kind}")
-        return self.expr_statement(n)
+        pre, post = self._hoist(n)
+        return pre + self.expr_statement(n) + post
 
     def _has(self, n: dict[str, Any], kind: str) -> bool:
         if n.get("kind") == kind:
@@ -549,12 +558,17 @@ class _Statements(_Translator):
         from ..vtypes import ArrayT, StructT
 
         bare = " ".join(re.sub(r"\b(const|volatile)\b", " ", qual).split())
+        desugared = (tdict or {}).get("desugaredQualType")
         m = re.match(r"^(.*?)\s*\[(\d+)\]$", bare)
         if m:
-            elem = self._local_type(m.group(1))
+            # The scanner writes an enum element's integer type into `desugaredQualType`.
+            dm = re.match(r"^(.*?)\s*\[(\d+)\]$", desugared or "")
+            elem_t = {"qualType": m.group(1), **({"desugaredQualType": dm.group(1)} if dm else {})}
+            elem = self._local_type(m.group(1), elem_t)
             return ArrayT(elem, int(m.group(2)))
         for st in self._known_structs():
-            if bare in (st.c_spelling, st.c_spelling.replace("struct ", "")):
+            names = (st.c_spelling, st.c_spelling.replace("struct ", ""))
+            if bare in names or (desugared and " ".join(desugared.split()) in names):
                 return st
         t = node_ctype({"type": tdict or {"qualType": qual}})
         if t.blood is None:
@@ -580,6 +594,8 @@ class _Statements(_Translator):
         visit(self.fn.ret_vt)
         if self.fn.globals_t:
             visit(self.fn.globals_t)
+        for st in self.file_structs:  # structs only locals use
+            visit(st)
         return list(found.values())
 
     def struct_value(self, e: dict[str, Any]) -> str:
@@ -739,9 +755,54 @@ class _Statements(_Translator):
         return super().binary(n)
 
     def unary(self, n: dict[str, Any]) -> _E:
+        if id(n) in self._hoisted:  # its ++/-- runs before or after the statement
+            target = n["inner"][0]
+            return self.place(target), self.scalar(node_ctype(target))
         if n.get("opcode") == "!" and self._pointer_param(n["inner"][0]):
             return "false", "bool"
         return super().unary(n)
+
+    def _hoist(self, n: dict[str, Any]) -> tuple[list[str], list[str]]:
+        """`out[o++] = v` is `out[o] = v` then `o = o + 1`, when `o` appears only once in
+        the statement: C sequences the increment before the next statement, and with one
+        reference no other part of the statement can see the difference."""
+        found: list[dict[str, Any]] = []
+
+        def walk(x: dict[str, Any]) -> None:
+            if x is not n and x.get("kind") == "UnaryOperator" and x.get("opcode") in (
+                    "++", "--"):
+                found.append(x)
+            for c in x.get("inner", []):
+                if isinstance(c, dict):
+                    walk(c)
+
+        walk(n)
+        if not found:
+            return [], []
+        refs: dict[str, int] = {}
+
+        def count(x: dict[str, Any]) -> None:
+            if x.get("kind") == "DeclRefExpr":
+                rid = x.get("referencedDecl", {}).get("id", "")
+                refs[rid] = refs.get(rid, 0) + 1
+            for c in x.get("inner", []):
+                if isinstance(c, dict):
+                    count(c)
+
+        count(n)
+        pre: list[str] = []
+        post: list[str] = []
+        for node in found:
+            target = _strip(node["inner"][0])
+            if target.get("kind") != "DeclRefExpr":
+                raise Unsupported(f"`{node['opcode']}` on something that is not a variable")
+            rid = target.get("referencedDecl", {}).get("id", "")
+            if refs.get(rid, 0) != 1:
+                raise Unsupported(f"`{node['opcode']}` on a variable the statement uses again")
+            line = self.increment(node["inner"][0], "+" if node["opcode"] == "++" else "-")
+            (post if node.get("isPostfix") else pre).append(line)
+            self._hoisted.add(id(node))
+        return pre, post
 
     def expr(self, n: dict[str, Any]) -> _E:
         kind = n.get("kind")
