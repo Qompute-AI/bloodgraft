@@ -56,6 +56,7 @@ class TypeEnv:
         self.records_by_tag: dict[str, str] = {}
         self.record_typedef: dict[str, str] = {}  # record id -> typedef name
         self._structs: dict[str, StructT] = {}
+        self._resolving: set[str] = set()  # structs whose fields are being resolved
         self._names: dict[str, str] = {}  # Blood name -> record id, to keep names unique
         # Every declaration of a struct (forward ones included) -> its tag, because clang
         # gives `typedef struct foo foo_t;` the forward declaration's id, not the definition's.
@@ -249,12 +250,27 @@ class TypeEnv:
         c_spelling = f"struct {tag}" if tag else (typedef or "")
         if not c_spelling:
             raise Unresolved("anonymous-struct", "anonymous struct without a typedef")
+        if rec_id in self._resolving:  # reached again through one of its own fields
+            raise Unresolved("pointer-field", f"`{c_spelling}` refers to itself")
+        self._resolving.add(rec_id)
+        try:
+            fields = self._fields(node, c_spelling)
+        finally:
+            self._resolving.discard(rec_id)
+        name = pascal(typedef or tag or "Struct")
+        base, k = name, 2
+        while name in self._names and self._names[name] != rec_id:
+            name, k = f"{base}{k}", k + 1
+        self._names[name] = rec_id
+        st = StructT(name, c_spelling, tuple(fields))
+        self._structs[rec_id] = st
+        return st
+
+    def _fields(self, node: dict[str, Any], c_spelling: str) -> list[Field]:
         fields = []
         for f in node.get("inner", []):
             if f.get("kind") != "FieldDecl":
-                if f.get("kind") == "RecordDecl":
-                    continue  # nested definitions are resolved through their field
-                continue
+                continue  # nested definitions are resolved through their field
             if f.get("isBitfield"):
                 raise Unresolved("bit-field", f"`{c_spelling}.{f.get('name')}` is a bit-field")
             if not f.get("name"):
@@ -265,11 +281,4 @@ class TypeEnv:
             fields.append(Field(f["name"], ft))
         if not fields:
             raise Unresolved("empty-struct", f"`{c_spelling}` has no fields")
-        name = pascal(typedef or tag or "Struct")
-        base, k = name, 2
-        while name in self._names and self._names[name] != rec_id:
-            name, k = f"{base}{k}", k + 1
-        self._names[name] = rec_id
-        st = StructT(name, c_spelling, tuple(fields))
-        self._structs[rec_id] = st
-        return st
+        return fields
