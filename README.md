@@ -50,6 +50,7 @@ written out as a language-aware corpus for small models.
 | `const char *s` | `s: [i8]`, including its NUL |
 | `T *q` used as one value | `mut q: [T]` of length 1 |
 | `T p[N]` parameters, and `&local` passed to one of them | `[T]` of length N; a local is boxed and copied back |
+| `p + off`, `&p[k]` and array fields `q->lane` passed as pointers | subslices `p[off..]` and fields `q.lane` |
 | structs by value, `const S *`, `S *`, and returned | `@repr(C)` structs: `s: S`, `mut s: S`, `-> S` |
 | mutable globals | fields of `mut g: Globals` |
 | `static const T table[N]` | `const TABLE: [T; N]` |
@@ -70,10 +71,10 @@ functions whose results differ between libraries are not ported.
 Of the 1917 C functions in sentientNS, 353 are portable file by file, and 371 when each file
 is linked with the files that define its callees ([ADR 0006](docs/adr/0006-cross-file-calls.md)).
 Of the 259 portable functions in 14 kernel files (`scw.c`, `atomic_frame.c`,
-`quaternion_kernel.c` and others), 200 are drafted by rule and verified against C. 50 are not
-drafted yet (pointer arguments that are not parameters, local pointers, `__int128`, compound
-literals). 9 compile but are left unverified because their inputs gave too little evidence;
-none disagreed with C. The largest remaining gains are pointer parameters, global state and
+`quaternion_kernel.c` and others), 217 are drafted by rule and verified against C. 31 are not
+drafted yet (local pointers, `continue` in a `for` loop, `__int128`, compound literals). 11
+compile but are left unverified because their inputs gave too little evidence; none
+disagreed with C. The largest remaining gains are pointer parameters, global state and
 pointer returns.
 
 ## What a run looks like
@@ -227,7 +228,7 @@ The project was built test-first. Behavior is specified in Gherkin under
 (Hypothesis).
 
 ```sh
-make test        # 256 tests; the @blood scenarios compile and run real Blood
+make test        # 267 tests; the @blood scenarios compile and run real Blood
 make test-fast   # without the Blood toolchain
 ```
 

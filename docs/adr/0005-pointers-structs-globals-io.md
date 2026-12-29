@@ -101,6 +101,16 @@ length N. A caller that passes `&local` for a one-element out-parameter gets the
 in a `[T; 1]` temporary and copied back after the call. A boxed call inside a condition or
 `return` is refused, because there is nowhere to copy back.
 
+**Pointers into a buffer.** `p + off`, `off + p` and `&p[k]`, over a buffer parameter, a
+local or global array, or an array field, pass the subslice `p[off..]`; an array field
+`q->lane` passes `q.lane`. Blood cannot assign through a subslice, so libc loops index the
+base buffer, `out[off + k]`. A `memmove` within one buffer copies forward or backward,
+whichever way leaves the overlap intact. Arithmetic on a cast pointer (`(uint8_t *)w + 1`)
+is left to a model, because its offset counts different elements. Taking `&p[k]` of a
+parameter lets the pointer escape, so `k` no longer bounds the parameter's length. Where the
+callee takes one element, `&p[k]` is still boxed, because two mutable subslices of one array
+in one call are refused by Blood.
+
 **libc and libm.** `memset`, `memcpy`, `memmove`, `memcmp`, `strlen`, `strcmp` and `strncmp`
 become loops and helpers in `crossmatch_libc.blood`. The oracle compares their results with
 `cm_strcmp`/`cm_strncmp`, which keep the sign and magnitude of the shipped library, because

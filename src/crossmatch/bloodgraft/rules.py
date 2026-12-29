@@ -976,6 +976,12 @@ class _Statements(_Translator):
             text, k = self.expr(a)
             return self.as_value(text, k, node_ctype(a))
         inner = _strip(a)
+        if s.kind in ("buffer", "cstring") and s.fixed != 1:
+            # one element is boxed below: two `&parts[k]` of one call would otherwise be
+            # two live mutable views of `parts`, which Blood refuses
+            view = self.buffer_view(inner, s)
+            if view is not None:
+                return f"mut {view}" if s.mutable else view
         if inner.get("kind") == "UnaryOperator" and inner.get("opcode") == "&":
             target = inner["inner"][0]
             if s.kind == "buffer" and s.fixed == 1 and node_ctype(target).blood is not None:
@@ -997,6 +1003,23 @@ class _Statements(_Translator):
             raise Unsupported(f"argument `{pname}` has a different shape than the callee needs")
         return f"mut {blood_ident(pname)}" if s.mutable else blood_ident(pname)
 
+    def buffer_view(self, n: dict[str, Any], s: Any) -> str | None:
+        """A slice for `p + off`, `&p[k]` or an array field, passed where the callee takes a
+        buffer; None for the other argument forms."""
+        from ..vtypes import blood_type
+
+        n = _implicit(n)
+        mem = _offset_view(self, n)
+        if mem is None:
+            if n.get("kind") != "MemberExpr":
+                return None
+            mem = _mem_arg(self, n)
+        if mem.whole:
+            return None
+        if blood_type(mem.elem) != blood_type(s.vt):
+            raise Unsupported("a pointer into a buffer of another element type")
+        return mem.view()
+
 
 # -- libc memory, strings and math ---------------------------------------------------------------
 
@@ -1009,6 +1032,16 @@ class _Mem:
     elem: Any  # vtypes value type of one element (the struct itself when `whole`)
     count: int | None  # element count when known
     whole: bool = False  # one struct object, not a run of elements
+    offset: str | None = None  # Blood `u64`: the first element, for `p + off` and `&p[k]`
+
+    def at(self, i: str) -> str:
+        """Element `i` of the view. Blood cannot assign through a subslice, so this indexes
+        the base buffer."""
+        return f"{self.place}[{self.offset} + {i}]" if self.offset else f"{self.place}[{i}]"
+
+    def view(self) -> str:
+        """The view as a slice, for reading and for passing on."""
+        return f"{self.place}[({self.offset})..]" if self.offset else self.place
 
 
 def _bare(n: dict[str, Any]) -> dict[str, Any]:
@@ -1022,6 +1055,9 @@ def _mem_arg(tr: _Statements, a: dict[str, Any]) -> _Mem:
     from ..vtypes import ArrayT, StructT
 
     n = _bare(a)
+    shifted = _offset_view(tr, n)
+    if shifted is not None:
+        return shifted
     kind = n.get("kind")
     if kind == "UnaryOperator" and n.get("opcode") == "&":
         inner = _bare(n["inner"][0])
@@ -1058,6 +1094,47 @@ def _mem_arg(tr: _Statements, a: dict[str, Any]) -> _Mem:
         if isinstance(vt, ArrayT):
             return _Mem(tr.place(n), vt.elem, vt.n)
     raise Unsupported("pointer argument that is not a buffer, array or struct")
+
+
+def _implicit(n: dict[str, Any]) -> dict[str, Any]:
+    """Strip implicit casts and parentheses, but not a cast the source wrote."""
+    while n.get("kind") in ("ImplicitCastExpr", "ParenExpr") and n.get("inner"):
+        n = n["inner"][0]
+    return n
+
+
+def _is_pointerish(n: dict[str, Any]) -> bool:
+    t = n.get("type", {})
+    q = t.get("desugaredQualType") or t.get("qualType", "")
+    return "*" in q or "[" in q
+
+
+def _offset_view(tr: _Statements, n: dict[str, Any]) -> _Mem | None:
+    """`base + off`, `off + base` and `&base[k]` over a buffer, an array or an array field.
+    None when `n` is none of these."""
+    if n.get("kind") == "BinaryOperator" and n.get("opcode") == "+":
+        lhs, rhs = n["inner"]
+        if _is_pointerish(lhs) == _is_pointerish(rhs):
+            return None
+        ptr, off = (lhs, rhs) if _is_pointerish(lhs) else (rhs, lhs)
+    elif n.get("kind") == "UnaryOperator" and n.get("opcode") == "&":
+        target = _implicit(n["inner"][0])
+        if target.get("kind") != "ArraySubscriptExpr":
+            return None
+        ptr, off = target["inner"]
+        if not _is_pointerish(ptr):  # `k[p]`
+            ptr, off = off, ptr
+    else:
+        return None
+    base_node = _implicit(ptr)
+    if base_node.get("kind") == "CStyleCastExpr":
+        raise Unsupported("pointer arithmetic on a cast pointer")
+    base = _mem_arg(tr, base_node)
+    if base.whole:
+        raise Unsupported("pointer arithmetic on a struct")
+    step = _u64(tr, off)
+    start = f"({base.offset}) + ({step})" if base.offset else step
+    return _Mem(base.place, base.elem, None, False, start)
 
 
 def _elem_size(mem: _Mem) -> int:
@@ -1118,6 +1195,16 @@ def _elem_count(tr: _Statements, size: dict[str, Any], mem: _Mem) -> str:
     raise Unsupported("byte count that is not (elements * sizeof element)")
 
 
+def _loop_either_way(tr: _Statements, count: str, body: str, dst: str, src: str) -> str:
+    k = tr._fresh("k")
+    forward = (f"let {k}: u64 = 0u64\n        while {k} < {count} {{\n            "
+               f"{body.replace('@', k)}\n            {k} = {k} + 1u64\n        }}")
+    backward = (f"let {k}: u64 = {count}\n        while {k} > 0u64 {{\n            "
+                f"{k} = {k} - 1u64\n            {body.replace('@', k)}\n        }}")
+    return (f"{{\n    if {dst} <= {src} {{\n        {forward}\n    }} else {{\n        "
+            f"{backward}\n    }}\n}}")
+
+
 def _loop(tr: _Statements, count: str, body: str) -> str:
     k = tr._fresh("k")
     return (f"{{\n    let {k}: u64 = 0u64\n    while {k} < {count} {{\n        "
@@ -1156,7 +1243,7 @@ def _libc_memset(tr: _Statements, args: list[dict[str, Any]], statement: bool) -
         value = zero_value(mem.elem)
     else:
         raise Unsupported("memset with a non-zero byte over multi-byte elements")
-    return _loop(tr, count, f"{mem.place}[@] = {value}"), "()"
+    return _loop(tr, count, f"{mem.at('@')} = {value}"), "()"
 
 
 def _libc_memcpy(tr: _Statements, args: list[dict[str, Any]], statement: bool) -> _E:
@@ -1171,7 +1258,13 @@ def _libc_memcpy(tr: _Statements, args: list[dict[str, Any]], statement: bool) -
         if _bytes_const(tr, args[2]) != _elem_size(dst):
             raise Unsupported("memcpy covers only part of a struct")
         return f"{dst.place} = {src.place}", "()"
-    return _loop(tr, count, f"{dst.place}[@] = {src.place}[@]"), "()"
+    body = f"{dst.at('@')} = {src.at('@')}"
+    if dst.place == src.place and (dst.offset or src.offset):
+        # one buffer: memmove copies as if through a temporary, so copy away from the
+        # overlap (memcpy's overlap is undefined, and the oracle skips it)
+        return _loop_either_way(tr, count, body, dst.offset or "0u64",
+                                src.offset or "0u64"), "()"
+    return _loop(tr, count, body), "()"
 
 
 def _byte_variant(mem: _Mem, name: str) -> str:
@@ -1187,12 +1280,12 @@ def _libc_memcmp(tr: _Statements, args: list[dict[str, Any]], statement: bool) -
     fn = _byte_variant(a, "libc_memcmp")
     if _byte_variant(b, "libc_memcmp") != fn:
         raise Unsupported("memcmp between signed and unsigned bytes")
-    return f"{fn}({a.place}, {b.place}, {_elem_count(tr, args[2], a)})", "i32"
+    return f"{fn}({a.view()}, {b.view()}, {_elem_count(tr, args[2], a)})", "i32"
 
 
 def _libc_strlen(tr: _Statements, args: list[dict[str, Any]], statement: bool) -> _E:
     s = _mem_arg(tr, args[0])
-    return f"{_byte_variant(s, 'libc_strlen')}({s.place})", "u64"
+    return f"{_byte_variant(s, 'libc_strlen')}({s.view()})", "u64"
 
 
 def _libc_strcmp(tr: _Statements, args: list[dict[str, Any]], statement: bool) -> _E:
@@ -1200,7 +1293,7 @@ def _libc_strcmp(tr: _Statements, args: list[dict[str, Any]], statement: bool) -
     fn = _byte_variant(a, "libc_strcmp")
     if _byte_variant(b, "libc_strcmp") != fn:
         raise Unsupported("strcmp between signed and unsigned bytes")
-    return f"{fn}({a.place}, {b.place})", "i32"
+    return f"{fn}({a.view()}, {b.view()})", "i32"
 
 
 def _libc_strncmp(tr: _Statements, args: list[dict[str, Any]], statement: bool) -> _E:
@@ -1208,7 +1301,7 @@ def _libc_strncmp(tr: _Statements, args: list[dict[str, Any]], statement: bool) 
     fn = _byte_variant(a, "libc_strncmp")
     if _byte_variant(b, "libc_strncmp") != fn:
         raise Unsupported("strncmp between signed and unsigned bytes")
-    return f"{fn}({a.place}, {b.place}, {_u64(tr, args[2])})", "i32"
+    return f"{fn}({a.view()}, {b.view()}, {_u64(tr, args[2])})", "i32"
 
 
 _LIBC_RULES = {

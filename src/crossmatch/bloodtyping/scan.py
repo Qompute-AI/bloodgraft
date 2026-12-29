@@ -694,6 +694,9 @@ class _Scanner:
                         use(pname).literal_indices.add(lit)
                     else:
                         use(pname).dynamic_index = True
+                    if parent is not None and parent.get("kind") == "UnaryOperator" and (
+                            parent.get("opcode") == "&"):
+                        use(pname).arithmetic = True  # `&p[k]` points on into the buffer
             elif kind == "MemberExpr" and n.get("isArrow"):
                 pname = pointer_param(n["inner"][0])
                 if pname:

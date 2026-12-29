@@ -7,7 +7,7 @@ that a small model does not have to have seen Blood before.
 
 from __future__ import annotations
 
-PRIMER_VERSION = "blood-0.0.25/3"
+PRIMER_VERSION = "blood-0.0.25/4"
 
 TYPE_TABLE = (
     ("int8_t / signed char", "i8"),
@@ -81,6 +81,9 @@ the result; you get their messages back if you are wrong.
 - Constant tables keep their C names: `HEX[(b & 15u8).to_u64()]`.
 - Fixed arrays are `[T; N]`: `let buf: [u8; 4] = [0u8; 4]`.
 - Pass slices and structs on to other ports by name: `count(p, n)`, `fill(mut out, n, v)`.
+  C's `p + off` and `&p[off]` are the subslice `p[off..]` (`fill(mut out[off..], n, v)`),
+  and an array field `q->lane` is `q.lane`. Blood cannot assign through a subslice, so
+  write `out[off + i] = v`, not `out[off..][i] = v`.
 - A function without a return type ends without a value. Use `return` to leave early.
 - Output and input go only through these helpers; `fd` is `1i32` for stdout, `2i32` for stderr:
   `io_put_str(fd, "text")`  `io_put_bytes(fd, bytes)`  `io_put_char(fd, c) -> i32`
